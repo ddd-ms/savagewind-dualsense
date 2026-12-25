@@ -386,12 +386,24 @@ uint8_t ds_player_led_filter(DsPlayerLedFilter *f, uint8_t raw_pled, bool loadin
     return f->stable_pled;
 }
 
+DsSessionMode ds_resolve_session_mode(bool menu, bool loading, bool paused, bool title, bool ui_cap,
+                                      bool focused, bool movie, bool in_event, bool dialogue) {
+    if (!focused || menu || loading || paused || title || ui_cap) return DS_MODE_PAUSED;
+    if (movie) return DS_MODE_CUTSCENE;
+    if (dialogue) return DS_MODE_DIALOGUE;
+    if (in_event) return DS_MODE_CUTSCENE;
+    return DS_MODE_PLAY;
+}
+
 bool ds_should_send_led(const uint8_t cur_rgb[3], uint8_t cur_pled, uint8_t cur_mute,
                         const uint8_t last_rgb[3], uint8_t last_pled, uint8_t last_mute,
                         uint64_t now_ns, uint64_t last_sent_ns, bool valid) {
     if (!valid) return true;
     if (now_ns >= last_sent_ns && now_ns - last_sent_ns < MS(50)) return false;  // max 20 Hz
     if (cur_pled != last_pled || cur_mute != last_mute) return true;
+    bool exact_black = (cur_rgb[0] == 0 && cur_rgb[1] == 0 && cur_rgb[2] == 0) &&
+                       (last_rgb[0] != 0 || last_rgb[1] != 0 || last_rgb[2] != 0);
+    if (exact_black) return true;
     int dr = abs((int)cur_rgb[0] - (int)last_rgb[0]);
     int dg = abs((int)cur_rgb[1] - (int)last_rgb[1]);
     int db = abs((int)cur_rgb[2] - (int)last_rgb[2]);
@@ -476,6 +488,7 @@ static uint32_t g_spk_rng = 0x51a7c9e3u;
 static _Atomic bool g_spk_hw_active;
 static _Atomic bool g_headset_fallback;
 static _Atomic bool world_output;
+static _Atomic bool native_vcm_output;
 static _Atomic uint32_t g_duck_epoch = 1;
 
 // Category B ADPCM coefficient hash -> clip & duck class table (populated once at RomFS load)
@@ -1596,7 +1609,7 @@ static void synth_vcm(float *l, float *r, int n, double rate) {
     uint64_t now = plat_now_ns();
     uint64_t alive = atomic_load_explicit(&alive_ns, memory_order_relaxed);
     bool live = hd_live && hd_focus && within_ns(now, alive, 200000000ull);
-    bool native = live && world_output;
+    bool native = live && native_vcm_output;
     // No callback is guaranteed between losing and regaining focus.
     static unsigned render_epoch;
     unsigned epoch = atomic_load_explicit(&vcm_epoch, memory_order_acquire);
@@ -2328,13 +2341,37 @@ static void weather_color(uint8_t out[3], DsWeather weather, uint64_t now) {
     }
 }
 
-void ds_lightbar_compute(uint8_t out_rgb[3], int lightbar_mode, bool play, const uint8_t *ambient, bool in_combat,
-                         bool blood_moon, int cur_hearts_q, int max_hearts_q,
-                         const uint64_t glow_ts[DS_GLOW_COUNT], const float glow_strength[DS_GLOW_COUNT],
-                         uint64_t now_ns) {
+void ds_lightbar_compute_mode(uint8_t out_rgb[3], int lightbar_mode, DsSessionMode mode, const uint8_t *ambient,
+                              bool in_combat, bool blood_moon, int cur_hearts_q, int max_hearts_q,
+                              const uint64_t glow_ts[DS_GLOW_COUNT], const float glow_strength[DS_GLOW_COUNT],
+                              uint64_t now_ns) {
     float c[3] = {20.0f, 215.0f, 55.0f};  // Layer 9: Link Classic Hero Green ambient
-    if (!play) {
+    if (mode == DS_MODE_PAUSED) {
         c[0] = 8.0f, c[1] = 70.0f, c[2] = 20.0f;  // Softly dimmed Hero Green in menus/pause/title
+    } else if (mode == DS_MODE_CUTSCENE) {
+        // Cinema blackout during in-engine cutscenes and pre-rendered movies; subtle dark crimson breath for Blood Moon cutscenes.
+        if (lightbar_mode == DS_LIGHTBAR_DYNAMIC && blood_moon) {
+            float breath = 0.35f + 0.65f * (0.5f + 0.5f * sinf((float)((double)now_ns * 1e-9 * TAU * 0.45)));
+            c[0] = 115.0f * breath;
+            c[1] =   5.0f * breath;
+            c[2] =  11.0f * breath;
+        } else {
+            c[0] = 0.0f, c[1] = 0.0f, c[2] = 0.0f;
+        }
+    } else if (mode == DS_MODE_DIALOGUE) {
+        // Keep calm scene ambiance during NPC dialogue without menu-green snap, combat orange, or low-HP flashing.
+        if (lightbar_mode == DS_LIGHTBAR_HEALTH) {
+            if (cur_hearts_q >= 0 && max_hearts_q > 0 && (float)cur_hearts_q / (float)max_hearts_q <= 0.60f)
+                c[0] = 240.0f, c[1] = 185.0f, c[2] = 20.0f;
+        } else {
+            if (ambient) for (int i = 0; i < 3; i++) c[i] = ambient[i];
+            if (blood_moon) {
+                float breath = 0.45f + 0.55f * (0.5f + 0.5f * sinf((float)((double)now_ns * 1e-9 * TAU * 0.45)));
+                c[0] = 210.0f * breath;
+                c[1] =  10.0f * breath;
+                c[2] =  20.0f * breath;
+            }
+        }
     } else if (lightbar_mode == DS_LIGHTBAR_HEALTH) {
         bool low_hp = ds_is_low_hp(true, cur_hearts_q, max_hearts_q);
         if (low_hp) {
@@ -2420,6 +2457,14 @@ void ds_lightbar_compute(uint8_t out_rgb[3], int lightbar_mode, bool play, const
     }
     for (int i = 0; i < 3; i++)
         out_rgb[i] = (uint8_t)lroundf(c[i] < 0.0f ? 0.0f : c[i] > 255.0f ? 255.0f : c[i]);
+}
+
+void ds_lightbar_compute(uint8_t out_rgb[3], int lightbar_mode, bool play, const uint8_t *ambient, bool in_combat,
+                         bool blood_moon, int cur_hearts_q, int max_hearts_q,
+                         const uint64_t glow_ts[DS_GLOW_COUNT], const float glow_strength[DS_GLOW_COUNT],
+                         uint64_t now_ns) {
+    ds_lightbar_compute_mode(out_rgb, lightbar_mode, play ? DS_MODE_PLAY : DS_MODE_PAUSED, ambient, in_combat,
+                             blood_moon, cur_hearts_q, max_hearts_q, glow_ts, glow_strength, now_ns);
 }
 
 typedef struct {
@@ -2550,8 +2595,10 @@ static bool live_bool_flag(uint32_t *hash_cache, const char *name) {
 }
 #endif
 
-static void poll_player_state(uint64_t now, bool play, PlayerLedState *out) {
+static void poll_player_state(uint64_t now, DsSessionMode mode, PlayerLedState *out) {
     memset(out, 0, sizeof *out);
+    bool play = (mode == DS_MODE_PLAY);
+    bool read_state = (mode != DS_MODE_PAUSED);
     uint64_t exh = atomic_load_explicit(&g_exhausted_ns, memory_order_relaxed);
     bool latched = atomic_load_explicit(&g_stam_exhausted_latch, memory_order_relaxed);
 #ifdef SW_RUNTIME
@@ -2570,18 +2617,18 @@ static void poll_player_state(uint64_t now, bool play, PlayerLedState *out) {
         bool game_tired = false;
         uint64_t player = 0;
         bool player_ok = false;
-        if (play && g_game_version && strcmp(g_game_version, "1.9.0") == 0) {
+        if (read_state && g_game_version && strcmp(g_game_version, "1.9.0") == 0) {
             player = *(const volatile uint64_t *)(uintptr_t)(pinfo + 0x60);
             player_ok = (player >= HEAP_BASE && player <= heap_top - 0x2004);
             if (player_ok) {
                 // The game's guard and squat bits, also used by the guard and camera assists.
-                guard_raised = (*(const volatile uint32_t *)(uintptr_t)(player + 0xc40) & 0x10u) != 0;
-                crouched = (*(const volatile uint32_t *)(uintptr_t)(player + 0xcec) & 4u) != 0;
+                guard_raised = play && ((*(const volatile uint32_t *)(uintptr_t)(player + 0xc40) & 0x10u) != 0);
+                crouched = play && ((*(const volatile uint32_t *)(uintptr_t)(player + 0xcec) & 4u) != 0);
                 float max_stam = *(const volatile float *)(uintptr_t)(player + 0x186c);
                 if (isfinite(max_stam) && max_stam >= 1000.0f && max_stam <= 3500.0f)
                     g_stam_tracker.max_stamina_seen = max_stam;
                 uint32_t flags_c44 = *(const volatile uint32_t *)(uintptr_t)(player + 0xc44);
-                game_tired = (flags_c44 & 0x00100000u) != 0;
+                game_tired = play && ((flags_c44 & 0x00100000u) != 0);
             }
         }
 
@@ -2639,7 +2686,7 @@ static void poll_player_state(uint64_t now, bool play, PlayerLedState *out) {
                 out->r_elec  = u_elec  && (g_settings.hero_soul_electric || (c_elec > 0 && isfinite(t_elec) && t_elec <= 1e-4f));
                 out->r_water = u_water && (g_settings.hero_soul_water    || (isfinite(t_water) && t_water <= 1e-4f));
 
-                if (g_champ_prev_valid && player == g_champ_prev_player) {
+                if (play && g_champ_prev_valid && player == g_champ_prev_player) {
                     if (u_wind && (c_wind < g_prev_c_wind || (g_prev_t_wind <= 0.01f && isfinite(t_wind) && t_wind > 0.01f)))
                         dualsense_glow(DS_GLOW_REVALI, 1.0f);
                     if (u_fire && (c_fire < g_prev_c_fire || (g_prev_t_fire <= 0.01f && isfinite(t_fire) && t_fire > 0.01f)))
@@ -2664,7 +2711,7 @@ static void poll_player_state(uint64_t now, bool play, PlayerLedState *out) {
     out->crouched = play && crouched;
     dualsense_set_crouch(crouched);
 #else
-    (void)play;
+    (void)read_state;
 #endif
     if (!out->pinfo_ok && latched && !within_ns(now, exh, MS(3000))) {
         atomic_store_explicit(&g_stam_exhausted_latch, false, memory_order_relaxed);
@@ -2674,22 +2721,23 @@ static void poll_player_state(uint64_t now, bool play, PlayerLedState *out) {
     if (play && out->exhausted) dualsense_glow(DS_GLOW_EXHAUSTED, 1.0f);
 }
 
-static void compute_player_leds(uint64_t now, uint64_t slowmo_elapsed, bool play, bool slowmo_active, const PlayerLedState *ps,
+static void compute_player_leds(uint64_t now, uint64_t slowmo_elapsed, DsSessionMode mode, bool slowmo_active, const PlayerLedState *ps,
                                 uint8_t *out_pled, bool *out_fade, uint8_t *out_mute, bool *out_set_pled, bool *out_set_mute) {
     *out_pled = 0;
     *out_fade = false;
     *out_mute = 0;
     *out_set_pled = false;
     *out_set_mute = false;  // Keep mic-mute orange LED strictly untouched / OFF!
-    int mode = g_settings.dualsense_player_leds;
-    if (mode == DS_PLED_DEFAULT) return;
+    int mode_led = g_settings.dualsense_player_leds;
+    if (mode_led == DS_PLED_DEFAULT) return;
 
     *out_set_pled = true;
-    if (!play) {
+    if (mode == DS_MODE_PAUSED) {
         *out_pled = 0x04u;
         return;
     }
-    if (slowmo_active) {
+    bool play = (mode == DS_MODE_PLAY);
+    if (play && slowmo_active) {
         *out_pled = ds_slowmo_player_leds(slowmo_elapsed);
         return;
     }
@@ -2697,12 +2745,23 @@ static void compute_player_leds(uint64_t now, uint64_t slowmo_elapsed, bool play
         *out_pled = 0x04u;
         return;
     }
-    if (mode == DS_PLED_STAMINA) {
+    if (mode_led == DS_PLED_STAMINA) {
         *out_pled = ds_champions_or_stamina_leds(false, false, false, false, 0, false, false,
-                                                 ps->stamina, g_max_stamina_seen, ps->exhausted, now);
+                                                 ps->stamina, g_max_stamina_seen, play && ps->exhausted, now);
         return;
     }
-    if (mode == DS_PLED_CHAMPIONS) {
+    if (mode_led == DS_PLED_CHAMPIONS) {
+        if (!play) {
+            // Cutscenes & NPC dialogue: hold steady unlocked-ready Champion LEDs with zero blinking/breathing.
+            uint8_t leds = 0x04u;
+            if ((ps->unlocked & 1) && ps->r_wind)  leds |= 0x01u;
+            if ((ps->unlocked & 2) && ps->r_fire)  leds |= 0x02u;
+            if ((ps->unlocked & 4) && ps->r_elec)  leds |= 0x08u;
+            if ((ps->unlocked & 8) && ps->r_water) leds |= 0x10u;
+            *out_pled = leds;
+            *out_fade = false;
+            return;
+        }
         *out_pled = ds_champions_leds_live(ps->r_wind, ps->r_fire, ps->r_elec, ps->r_water,
                                            ps->unlocked, ps->crouched, now, out_fade);
     }
@@ -2829,8 +2888,9 @@ static DsPlayerLedFilter g_pled_filter;
 static uint64_t slowmo_start_ns;
 
 static _Atomic uint64_t play_ns;
-static _Atomic bool play_ui = true;
+static _Atomic int g_frame_mode = DS_MODE_PAUSED;
 static _Atomic int g_frame_weather = DS_PAUSED;
+static _Atomic bool g_blood_moon_cutscene;
 
 static DsHidPacketSpec release_outputs(void) {
     DsHidPacketSpec off = {.set_triggers = true, .set_audio = spk_sent_on,
@@ -2894,13 +2954,17 @@ static void hid_state_update(SDL_Gamepad *pad, bool focused, int bow_tension_hin
 #else
     bool ui_cap = false;
 #endif
-    bool play = g_settings.adaptive_triggers && focused && !play_ui && live_frame && !ui_cap;
-    bool led_play = focused && !play_ui && live_frame && !ui_cap;
+    DsSessionMode mode = (focused && live_frame && !ui_cap)
+                             ? (DsSessionMode)atomic_load_explicit(&g_frame_mode, memory_order_relaxed)
+                             : DS_MODE_PAUSED;
+    bool play = g_settings.adaptive_triggers && mode == DS_MODE_PLAY;
+    bool led_play = (mode == DS_MODE_PLAY);
 
     // Poll live health, Bullet Time, stamina exhaustion & Champion abilities BEFORE computing triggers/lightbar/LEDs
     int cur_q = -1, max_q = 0;
     bool have_hp = link_health_read(&cur_q, &max_q);
-    bool bm = atomic_load_explicit(&g_blood_moon_music, memory_order_relaxed);
+    bool bm = atomic_load_explicit(&g_blood_moon_music, memory_order_relaxed) ||
+              atomic_load_explicit(&g_blood_moon_cutscene, memory_order_relaxed);
     bool vfr_slowmo = false;
     {
         bool hurt_now = false;
@@ -2940,7 +3004,7 @@ static void hid_state_update(SDL_Gamepad *pad, bool focused, int bow_tension_hin
     if (!slowmo_active) slowmo_start_ns = 0;
 
     PlayerLedState pstate;
-    poll_player_state(now, led_play, &pstate);
+    poll_player_state(now, mode, &pstate);
 
     // Synced Low HP lub-dub VCM, Exhausted 3 Hz panting VCM, and VCM-only Stamina refill snap
     bool vcm_ok = led_play && g_settings.dualsense_ambient_haptics && g_settings.dualsense_haptics && g_settings.rumble;
@@ -2971,18 +3035,20 @@ static void hid_state_update(SDL_Gamepad *pad, bool focused, int bow_tension_hin
             gstr[i] = atomic_load_explicit(&glow_amp[i], memory_order_relaxed);
         }
         uint8_t ambient[3];
-        weather_color(ambient, dualsense_fx_weather(now), now);
+        DsWeather rgb_weather = led_play ? dualsense_fx_weather(now)
+                                         : (DsWeather)atomic_load_explicit(&g_frame_weather, memory_order_relaxed);
+        weather_color(ambient, rgb_weather, now);
         uint64_t cbt = atomic_load_explicit(&g_combat_ns, memory_order_relaxed);
         bool in_combat = rt_in_combat() || within_ns(now, cbt, MS(4000));
-        ds_lightbar_compute(cur_rgb, g_settings.dualsense_lightbar, led_play, ambient, in_combat, bm,
-                            cur_q, max_q, gts, gstr, now);
+        ds_lightbar_compute_mode(cur_rgb, g_settings.dualsense_lightbar, mode, ambient, in_combat, bm,
+                                 cur_q, max_q, gts, gstr, now);
     }
     bool loading = framepace_loading_ui();
-    bool in_menu = !led_play;
+    bool in_menu = (mode == DS_MODE_PAUSED);
     uint8_t raw_pled = 0, cur_pled = 0, cur_mute = 0;
     bool set_pled = false, set_mute = false, pled_fade = false;
     if (focused && live_frame) {
-        compute_player_leds(now, now - slowmo_start_ns, led_play, slowmo_active, &pstate,
+        compute_player_leds(now, now - slowmo_start_ns, mode, slowmo_active, &pstate,
                             &raw_pled, &pled_fade, &cur_mute, &set_pled, &set_mute);
         if (set_pled)
             cur_pled = ds_player_led_filter(&g_pled_filter, raw_pled, loading, in_menu, slowmo_active || pled_fade, now);
@@ -3045,7 +3111,9 @@ static void hid_state_update(SDL_Gamepad *pad, bool focused, int bow_tension_hin
         int rgb_delta = abs((int)cur_rgb[0] - (int)led_sent_rgb[0]) +
                         abs((int)cur_rgb[1] - (int)led_sent_rgb[1]) +
                         abs((int)cur_rgb[2] - (int)led_sent_rgb[2]);
-        if (release_lb || (want_lb && (!lb_sent_valid || spec.set_led_setup || usb_led_keepalive || rgb_delta >= 6))) {
+        bool exact_black = (cur_rgb[0] == 0 && cur_rgb[1] == 0 && cur_rgb[2] == 0) &&
+                           (led_sent_rgb[0] != 0 || led_sent_rgb[1] != 0 || led_sent_rgb[2] != 0);
+        if (release_lb || (want_lb && (!lb_sent_valid || spec.set_led_setup || usb_led_keepalive || exact_black || rgb_delta >= 6))) {
             spec.set_lightbar = true;
             memcpy(spec.rgb, cur_rgb, 3);
             memcpy(led_sent_rgb, cur_rgb, 3);
@@ -3124,16 +3192,24 @@ void dualsense_frame(bool menu) {
     bool dialogue = framepace_dialogue_ui();
     bool in_event = framepace_in_event();
     bool paused = framepace_paused();
-    bool blocked = menu || loading || dialogue || in_event || paused;
+    bool movie = framepace_movie_playing();
+    bool bm_event = framepace_blood_moon_event();
+    bool menu_ui = false, title_ui = false;
     DsWeather w = DS_UNKNOWN_WEATHER;
 #ifdef SW_RUNTIME
-    blocked |= framepace_menu_ui() || framepace_title_ui();
-    if (!blocked) w = game_place_interior() ? DS_INDOORS : (DsWeather)weather_current();
-    if (ds_log() && !blocked && w != g_frame_weather)
+    menu_ui = framepace_menu_ui();
+    title_ui = framepace_title_ui();
+#endif
+    DsSessionMode mode = ds_resolve_session_mode(menu || menu_ui, loading, paused, title_ui, false,
+                                                 true, movie, in_event, dialogue);
+#ifdef SW_RUNTIME
+    if (mode != DS_MODE_PAUSED) w = game_place_interior() ? DS_INDOORS : (DsWeather)weather_current();
+    if (ds_log() && mode == DS_MODE_PLAY && w != g_frame_weather)
         LOG("[dualsense] scene: %s\n", w == DS_INDOORS ? "indoors" : w < DS_CLEAR ? "unknown" : g_weather_keys[3 + w]);
 #endif
-    play_ui = blocked;
-    atomic_store_explicit(&g_frame_weather, blocked ? DS_PAUSED : w, memory_order_relaxed);
+    atomic_store_explicit(&g_frame_mode, (int)mode, memory_order_relaxed);
+    atomic_store_explicit(&g_frame_weather, mode == DS_MODE_PAUSED ? DS_PAUSED : w, memory_order_relaxed);
+    atomic_store_explicit(&g_blood_moon_cutscene, bm_event, memory_order_relaxed);
     atomic_store_explicit(&play_ns, plat_now_ns(), memory_order_release);
 }
 
@@ -3158,7 +3234,10 @@ RT_ON_RESET(dualsense_reset) {
     // Stop FX and both audio/BT threads BEFORE guest memory can be decommitted during an in-place reboot.
     dualsense_fx_enable(false, false);
     dualsense_fx_set_scene(DS_PAUSED);
+    g_frame_mode = DS_MODE_PAUSED;
     g_frame_weather = DS_PAUSED;
+    g_blood_moon_cutscene = false;
+    native_vcm_output = false;
     world_output = false;
     sky_ns = 0;
     hd_live = false;
@@ -3200,7 +3279,8 @@ RT_ON_RESET(dualsense_reset) {
     tpulled[0] = tpulled[1] = false;
 
     atomic_store_explicit(&play_ns, 0, memory_order_relaxed);
-    play_ui = true;
+    atomic_store_explicit(&g_frame_mode, DS_MODE_PAUSED, memory_order_relaxed);
+    atomic_store_explicit(&g_blood_moon_cutscene, false, memory_order_relaxed);
     g_max_stamina_seen = 1000.0f;
     g_stam_tracker = (DsStaminaTracker){.max_stamina_seen = 1000.0f, .prev_stamina = -1.0f};
     memset(&g_low_hp_vcm, 0, sizeof g_low_hp_vcm);
@@ -3260,16 +3340,29 @@ bool dualsense_update(SDL_Gamepad *pad, bool focused, int bow_tension_hint) {
     bool ui_cap = false;
 #endif
     bool live_frame = within_ns(now, atomic_load_explicit(&play_ns, memory_order_acquire), MS(500));
-    DsWeather scene = live_frame && !ui_cap ? atomic_load_explicit(&g_frame_weather, memory_order_relaxed) : DS_PAUSED;
-    bool playing = active_session && scene != DS_PAUSED;
-    if (world_output && !playing) {
+    DsSessionMode mode = (active_session && live_frame && !ui_cap)
+                             ? (DsSessionMode)atomic_load_explicit(&g_frame_mode, memory_order_relaxed)
+                             : DS_MODE_PAUSED;
+    DsWeather scene = (active_session && live_frame && !ui_cap)
+                          ? (DsWeather)atomic_load_explicit(&g_frame_weather, memory_order_relaxed)
+                          : DS_PAUSED;
+    bool allow_native = active_session && mode != DS_MODE_PAUSED;
+    bool playing = active_session && mode == DS_MODE_PLAY;
+    if (native_vcm_output && !allow_native) {
         vibration_clear();
         atomic_fetch_add_explicit(&vcm_epoch, 1, memory_order_release);
-        clear_transients();
     }
+    if (world_output && !playing) {
+        clear_transients();
+        spk_clear_slots();
+    }
+    native_vcm_output = allow_native;
     world_output = playing;
-    dualsense_fx_set_scene(active_session ? scene : DS_PAUSED);
-    dualsense_fx_enable(active_session, last_hd);
+    // Cutscenes & pre-rendered movies are pure native_only: Nintendo's nn::hid HD Rumble passes straight through
+    // while ALL extended FX VCM and controller-speaker layers stay completely silent.
+    bool allow_fx = active_session && mode != DS_MODE_CUTSCENE;
+    dualsense_fx_set_scene(playing ? scene : DS_PAUSED);
+    dualsense_fx_enable(allow_fx, allow_fx && last_hd);
     hid_state_update(pad, focused, bow_tension_hint, usb_on, now);
     return last_suppress_rumble;
 }
@@ -3278,6 +3371,7 @@ void dualsense_pad_closed(SDL_Gamepad *gone) {
     if (!gone) return;
     last_valid = false;
     if (tpad == gone) {
+        native_vcm_output = false;
         world_output = false;
         vibration_clear();
         dualsense_fx_enable(false, false);

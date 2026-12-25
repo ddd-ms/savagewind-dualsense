@@ -52,11 +52,13 @@ bool link_health_read(int *cur, int *max) {
     return true;
 }
 
-static bool g_loading_ui, g_dialogue_ui, g_in_event, g_paused;
+static bool g_loading_ui, g_dialogue_ui, g_in_event, g_paused, g_movie_playing_ui, g_blood_moon_event;
 bool framepace_loading_ui(void) { return g_loading_ui; }
 bool framepace_dialogue_ui(void) { return g_dialogue_ui; }
 bool framepace_in_event(void) { return g_in_event; }
 bool framepace_paused(void) { return g_paused; }
+bool framepace_movie_playing(void) { return g_movie_playing_ui; }
+bool framepace_blood_moon_event(void) { return g_blood_moon_event; }
 
 // ---- Mock SDL3 gamepad & 4-ch USB audio device for end-to-end verification
 static SDL_GamepadType mock_pad_type = SDL_GAMEPAD_TYPE_PS5;
@@ -1514,7 +1516,7 @@ static SDL_Gamepad *const scene_pad = (SDL_Gamepad *)(uintptr_t)0xDA7A;
 
 static void scene_frame(DsWeather weather) {
     dualsense_frame(false);
-    if (!play_ui) g_frame_weather = weather;
+    if (g_frame_mode != DS_MODE_PAUSED) g_frame_weather = weather;
     dualsense_update(scene_pad, true, TENSION_NONE);
     hid_flush();
 }
@@ -2213,6 +2215,141 @@ static void test_storm_recovery(void) {
     puts("[PASS] 27. Distant vs near thunder, no false heart cue, low HP, thunder, damage, Mipha and current sky");
 }
 
+static void test_cutscenes_movies_and_dialogue(void) {
+    // 1. Session mode resolution priority: Pause/Menu/Loading/Title/UI/Unfocus > Movie > Dialogue > In-Event > Play
+    assert(ds_resolve_session_mode(false, false, false, false, false, true,  false, false, false) == DS_MODE_PLAY);
+    assert(ds_resolve_session_mode(false, false, false, false, false, true,  false, true,  false) == DS_MODE_CUTSCENE);
+    assert(ds_resolve_session_mode(false, false, false, false, false, true,  true,  false, false) == DS_MODE_CUTSCENE);
+    assert(ds_resolve_session_mode(false, false, false, false, false, true,  true,  true,  true ) == DS_MODE_CUTSCENE);
+    assert(ds_resolve_session_mode(false, false, false, false, false, true,  false, true,  true ) == DS_MODE_DIALOGUE);
+    assert(ds_resolve_session_mode(false, false, true,  false, false, true,  true,  true,  false) == DS_MODE_PAUSED);
+    assert(ds_resolve_session_mode(false, false, false, false, false, false, true,  true,  false) == DS_MODE_PAUSED);
+    assert(ds_resolve_session_mode(true,  false, false, false, false, true,  false, true,  false) == DS_MODE_PAUSED);
+    assert(ds_resolve_session_mode(false, true,  false, false, false, true,  false, true,  false) == DS_MODE_PAUSED);
+    assert(ds_resolve_session_mode(false, false, false, false, true,  true,  true,  false, false) == DS_MODE_PAUSED);
+
+    // 2. Real-time in-engine cutscene (in_event=true, !dialogue):
+    //    - Native nn::hid HD Rumble MUST pass straight through (never wiped on PLAY -> CUTSCENE!)
+    //    - Adaptive triggers MUST immediately release to 0x05 even if bow was drawn entering the cutscene
+    //    - Extended FX VCM & controller speaker MUST be 100% silent (pure native_only)
+    //    - Main-speaker ducking MUST be OFF (1.0f) so cutscene voices/music stay untouched
+    //    - RGB Lightbar MUST go pure #000000 cinema blackout (not menu dark green #084614!)
+    start_scene(DS_RAIN);
+    g_battle = true;
+    mock_cur_q = 4;  // Low HP before cutscene
+    bool down = false;
+    assert(dualsense_trigger_pulled(scene_pad, 1, 26000, &down) && down);
+    dualsense_bow_state(DS_BOW_DRAW, g_now_ns);
+    g_now_ns = MS(120650);  // Align with beat-1 peak of 900 ms Low-HP heartbeat (120650 % 900 = 50 ms)
+    scene_frame(DS_RAIN);
+    assert(tsent.r[0] == 0x21);
+    assert(mock_led_rgb[0] > 150 && mock_led_rgb[1] == 0 && mock_led_rgb[2] == 0);  // Bow heavy + bright low-HP red active in gameplay
+
+    // Start cutscene while native HD Rumble (e.g., Sheikah Tower rising) is active
+    g_vib[0] = (VibrationValue){.low_amplitude = 0.75f, .low_frequency = 120.0f, .high_amplitude = 0.35f, .high_frequency = 280.0f};
+    g_vib[1] = g_vib[0];
+    g_in_event = true;
+    g_now_ns += MS(70);
+    scene_frame(DS_RAIN);
+    assert(native_vcm_output && !world_output);
+    assert(tsent.r[0] == 0x05 && tsent.l[0] == 0x05);  // Triggers immediately SLACK!
+    assert(!atomic_load(&g_spk_hw_active));             // Main-speaker ducking OFF (1.0f)!
+    assert(dualsense_speaker_duck_for(DS_SPEAKER_FOCUSED, atomic_load(&g_spk_hw_active), false, DS_DUCK_CATB) == 1.0f);
+    assert(mock_led_rgb[0] == 0 && mock_led_rgb[1] == 0 && mock_led_rgb[2] == 0);  // Cinema blackout #000000!
+
+    // Fire footsteps, rain, thunder, chest open during cutscene: speaker MUST stay 0.0, native HD Rumble MUST play!
+    sound_event("EV_HeavyRain", .05f);
+    sound_event("Mt_Stone_Pl_MoveNormal_HeelR", .15f);
+    sound_event("SE_WeatherThunder", .65f);
+    sound_event("TboxFieldStone_Open", .20f);
+    Output cut_native = capture(2400);
+    assert(cut_native.spk == 0.0 && cut_native.peak > 0.50f);
+
+    // Zero native rumble during cutscene -> BOTH speaker and VCM must be 0.0 (pure native_only, zero extended FX!)
+    vibration_clear();
+    capture(2400);  // let 2 ms native actuator envelope settle to 0
+    sound_event("Mt_Stone_Pl_MoveNormal_HeelL", .20f);
+    sound_event("SE_WeatherThunder", .80f);
+    Output cut_quiet = capture(2400);
+    assert(cut_quiet.spk == 0.0 && cut_quiet.peak < 1e-4f);
+
+    // 3. Mid-cutscene PAUSE / UNFOCUS MUST immediately silence native HD Rumble (zero stale carryover!)
+    g_vib[0] = (VibrationValue){.low_amplitude = 0.80f, .low_frequency = 140.0f, .high_amplitude = 0.0f, .high_frequency = 320.0f};
+    g_vib[1] = g_vib[0];
+    assert(capture(2400).peak > 0.50f);
+    g_paused = true;
+    g_now_ns += MS(70);
+    scene_frame(DS_RAIN);
+    assert(!native_vcm_output && !world_output);
+    assert(mock_led_rgb[0] == 8 && mock_led_rgb[1] == 70 && mock_led_rgb[2] == 20);  // Pause menu dark green
+    Output paused_mid_cut = capture(2400);
+    assert(paused_mid_cut.peak == 0.0f && paused_mid_cut.spk == 0.0);
+    g_paused = false;
+
+    // 4. Blood Moon cutscene (Demo011_0 / BloodyMoonRelief) keeps subtle dark crimson breath instead of full blackout
+    g_blood_moon_event = true;
+    g_now_ns += MS(70);
+    scene_frame(DS_CLEAR);
+    assert(mock_led_rgb[0] >= 35 && mock_led_rgb[0] <= 120 && mock_led_rgb[1] <= 8 && mock_led_rgb[2] <= 15);
+    g_blood_moon_event = false;
+    g_in_event = false;
+
+    // 5. Pre-rendered WebM/MP4 movie (g_movie_playing_ui=true, even without in_event, e.g. Album Memory replay):
+    //    - Triggers SLACK, cinema blackout #000000, pure native_only VCM passthrough, speaker 0.0, ducking OFF!
+    g_movie_playing_ui = true;
+    g_vib[0] = (VibrationValue){.low_amplitude = 0.65f, .low_frequency = 110.0f, .high_amplitude = 0.0f, .high_frequency = 320.0f};
+    g_vib[1] = g_vib[0];
+    g_now_ns += MS(70);
+    scene_frame(DS_RAIN);
+    assert(native_vcm_output && !world_output);
+    assert(mock_led_rgb[0] == 0 && mock_led_rgb[1] == 0 && mock_led_rgb[2] == 0);
+    assert(tsent.r[0] == 0x05 && tsent.l[0] == 0x05);
+    Output mov_o = capture(2400);
+    assert(mov_o.spk == 0.0 && mov_o.peak > 0.40f);
+    g_movie_playing_ui = false;
+    vibration_clear();
+
+    // 6. NPC Dialogue (dialogue=true, !movie):
+    //    - Preserves calm scene ambient weather color (rain blue #147DC3, NOT menu dark green #084614, NOT combat/low-HP red!)
+    //    - Native HD Rumble allowed, triggers SLACK, speaker silent, ducking OFF!
+    g_dialogue_ui = true;
+    g_in_event = true;
+    g_now_ns += MS(600);  // allow smooth sky_color crossfade from Step 4 DS_CLEAR -> DS_RAIN to settle
+    scene_frame(DS_RAIN);
+    assert(native_vcm_output && !world_output);
+    assert(mock_led_rgb[0] == 20 && mock_led_rgb[1] == 125 && mock_led_rgb[2] == 195);  // Rain ambient preserved!
+    assert(tsent.r[0] == 0x05 && tsent.l[0] == 0x05);
+    assert(!atomic_load(&g_spk_hw_active));
+    g_dialogue_ui = false;
+    g_in_event = false;
+
+    // 7. 5 White Player LEDs during Cutscene & Dialogue: hold steady unlocked-ready Champions (no snap to 0x04, no blinking!)
+    PlayerLedState ps_all = {.pinfo_ok = true, .unlocked = 0x0F, .r_wind = true, .r_fire = true, .r_elec = true, .r_water = true, .crouched = true};
+    PlayerLedState ps_cd  = {.pinfo_ok = true, .unlocked = 0x0F, .r_wind = true, .r_fire = false, .r_elec = true, .r_water = true, .crouched = true};
+    uint8_t pled = 0, mute = 0;
+    bool fade = true, set_p = false, set_m = false;
+    compute_player_leds(g_now_ns, 0, DS_MODE_CUTSCENE, true, &ps_all, &pled, &fade, &mute, &set_p, &set_m);
+    assert(set_p && !set_m && pled == 0x1Fu && !fade);  // Stays all 5 solid, zero crouch/slowmo blink!
+    compute_player_leds(g_now_ns, 0, DS_MODE_CUTSCENE, false, &ps_cd, &pled, &fade, &mute, &set_p, &set_m);
+    assert(set_p && pled == (0x01u | 0x04u | 0x08u | 0x10u) && !fade);  // Cooldown LED steady off (no cinema blinking!)
+    compute_player_leds(g_now_ns, 0, DS_MODE_DIALOGUE, false, &ps_all, &pled, &fade, &mute, &set_p, &set_m);
+    assert(set_p && pled == 0x1Fu && !fade);
+
+    // 8. Returning to PLAY cleanly restores live scene color & speaker
+    g_battle = false;
+    mock_cur_q = 12;
+    dualsense_bow_state(DS_BOW_IDLE, g_now_ns);
+    g_now_ns += MS(70);
+    scene_frame(DS_RAIN);
+    assert(native_vcm_output && world_output);
+    assert(mock_led_rgb[0] == 20 && mock_led_rgb[1] == 125 && mock_led_rgb[2] == 195);
+    assert(atomic_load(&g_spk_hw_active));
+
+    mock_cur_q = -1;
+    dualsense_reset();
+    puts("[PASS] 28. Cutscenes, pre-rendered movies, Blood Moon cutscene, NPC dialogue, mid-cutscene pause & native_only VCM");
+}
+
 int main(int argc, char **argv) {
     test_hid_packets();
     test_butterworth_hpf();
@@ -2241,6 +2378,7 @@ int main(int argc, char **argv) {
     test_device_fallback();
     test_material_layers();
     test_storm_recovery();
-    puts("ALL 27 DualSense Immersion Engine test suites PASSED!");
+    test_cutscenes_movies_and_dialogue();
+    puts("ALL 28 DualSense Immersion Engine test suites PASSED!");
     return 0;
 }

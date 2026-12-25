@@ -267,10 +267,21 @@ index ad924ec..ddb131c 100644
      I(outline_items, 0, OUTLINE_COLOURS - 1, "off|red|orange|yellow|green|cyan|blue|pink|white"), I(outline_width, 1, 8, NULL),
      I(screen_filter, 0, FILTER_COUNT - 1,
 diff --git a/runtime/framepace.h b/runtime/framepace.h
-index 6dc2c6e..4bc68f6 100644
+index 6dc2c6e..f318fff 100644
 --- a/runtime/framepace.h
 +++ b/runtime/framepace.h
-@@ -46,6 +46,7 @@ void rt_vfr_update(uint64_t vfr);
+@@ -14,6 +14,10 @@ uint64_t framepace_period_ns(void);
+ bool framepace_on(void);
+ // An event is running: a cutscene, a talk, an item fanfare (the game's event manager has an active event)
+ bool framepace_in_event(void);
++// A pre-rendered movie (WebM/MP4 cutscene, e.g. Captured Memories / intro / ending) is actively decoding.
++bool framepace_movie_playing(void);
++// True while the active EventMgr event is a Blood Moon cutscene (Demo011_0 or BloodyMoonRelief).
++bool framepace_blood_moon_event(void);
+ // A MessageDialog layout is still drawable, including its closing animation.
+ bool framepace_dialogue_ui(void);
+ // The start screen or one of its menus is up (a 16:9 layout over pictures of its own)
+@@ -46,6 +50,7 @@ void rt_vfr_update(uint64_t vfr);
  uint64_t framepace_game_frame(void);
  // The game's last step in 30 fps frames (its VFR ratio: 1 at 30 fps, 0.5 at 60, 0.25 at 120)
  float framepace_frame_ratio(void);
@@ -417,18 +428,39 @@ index 671b8e6..d5d55f2 100644
 +    return dualsense_is_hd_active(pad);
  }
 diff --git a/runtime/hle/framepace.c b/runtime/hle/framepace.c
-index 488966f..8684ae4 100644
+index 488966f..e28b0ae 100644
 --- a/runtime/hle/framepace.c
 +++ b/runtime/hle/framepace.c
-@@ -640,8 +640,14 @@ typedef struct {
+@@ -95,6 +95,7 @@ static bool in_event(void) {
+ }
+ 
+ bool framepace_in_event(void) { return in_event(); }
++bool framepace_movie_playing(void) { return __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0; }
+ 
+ // The active event's name ("Demo014_0"): the event's name string, a char pointer at +0x68 to its buffer at +0x74
+ // (found with a probe on the new game's opening, Demo169_0). "" when there is none or it isn't in the heap.
+@@ -110,6 +111,12 @@ static const char *event_name(void) {
+     return n && n < 32 && !p[n] ? p : "";
+ }
+ 
++bool framepace_blood_moon_event(void) {
++    if (!in_event()) return false;
++    const char *name = event_name();
++    return !strcmp(name, "Demo011_0") || !strncmp(name, "BloodyMoon", 10);
++}
++
+ // Events held at the console's 30 fps whatever the chosen rate: a wait in them can miss its moment at another rate.
+ //   Master Kohga's entrance in the Yiga Clan hideout froze after "The strong! The burly!!" (#196, #455, #533): the picture
+ //   went on, the cutscene never finished. The hideout's EventTag starts Electric_Relic<WaitStable>, which calls the demo
+@@ -640,8 +647,14 @@ typedef struct {
  } PhysWorld;
  static PhysWorld g_phys[PHYS_WORLDS];
  static int g_phys_tick = -1;
 +static bool g_slowmo;
++
++bool framepace_slowmo(void) { return __atomic_load_n(&g_slowmo, __ATOMIC_RELAXED); }
  
 -RT_ON_RESET(phys_tick_reset) { memset(g_phys, 0, sizeof g_phys); }
-+bool framepace_slowmo(void) { return __atomic_load_n(&g_slowmo, __ATOMIC_RELAXED); }
-+
 +RT_ON_RESET(phys_tick_reset) {
 +    memset(g_phys, 0, sizeof g_phys);
 +    __atomic_store_n(&g_slowmo, false, __ATOMIC_RELAXED);
@@ -436,7 +468,7 @@ index 488966f..8684ae4 100644
  
  static PhysWorld *phys_world(uint64_t world, bool add) {
      for (int i = 0; i < PHYS_WORLDS; i++) {
-@@ -849,6 +855,29 @@ void rt_vfr_update(uint64_t vfr) {
+@@ -849,6 +862,29 @@ void rt_vfr_update(uint64_t vfr) {
      game_opt_tick();
      clock_probe(vfr);
      log_screens();

@@ -77,6 +77,16 @@ typedef enum {
     DS_CLEAR, DS_CLOUDY, DS_RAIN, DS_HEAVY_RAIN, DS_SNOW, DS_HEAVY_SNOW,
     DS_THUNDERSTORM, DS_THUNDER_RAIN, DS_SUN_SHOWER
 } DsWeather;
+
+typedef enum {
+    DS_MODE_PAUSED   = 0,  // Pause menu, inventory/map, title, loading, F1 overlay, unfocused
+    DS_MODE_PLAY     = 1,  // Active gameplay
+    DS_MODE_CUTSCENE = 2,  // Real-time in-engine cutscene (EventMgr, !dialogue) or pre-rendered movie
+    DS_MODE_DIALOGUE = 3,  // NPC / shop / sign dialogue overlay (!movie)
+} DsSessionMode;
+
+DsSessionMode ds_resolve_session_mode(bool menu, bool loading, bool paused, bool title, bool ui_cap,
+                                      bool focused, bool movie, bool in_event, bool dialogue);
 void dualsense_fx_set_scene(DsWeather scene);
 DsWeather dualsense_fx_weather(uint64_t now);
 float ds_snow_gust(DsWeather weather, uint64_t now);
@@ -245,6 +255,10 @@ void ds_lightbar_compute(uint8_t out_rgb[3], int lightbar_mode, bool play, const
                          bool blood_moon, int cur_hearts_q, int max_hearts_q,
                          const uint64_t glow_ts[DS_GLOW_COUNT], const float glow_strength[DS_GLOW_COUNT],
                          uint64_t now_ns);
+void ds_lightbar_compute_mode(uint8_t out_rgb[3], int lightbar_mode, DsSessionMode mode, const uint8_t *ambient,
+                              bool in_combat, bool blood_moon, int cur_hearts_q, int max_hearts_q,
+                              const uint64_t glow_ts[DS_GLOW_COUNT], const float glow_strength[DS_GLOW_COUNT],
+                              uint64_t now_ns);
 
 bool ds_is_low_hp(bool play, int cur_hearts_q, int max_hearts_q);
 float ds_low_hp_lub_dub_env(uint64_t now_ns);
