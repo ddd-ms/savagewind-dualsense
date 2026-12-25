@@ -30,9 +30,9 @@ savagewind-dualsense/
 ├── patches/savagewind-8ddd0b76-integration.patch  # Clean wiring into SavageWindRecomp (base 8ddd0b76)
 ├── scripts/apply-to-savagewind.sh              # One-step submodule + patch installer
 ├── docs/
-│   ├── dualsense-spec.zh-Hans.md               # Full DualSense SPEC v1.1 (中文)
-│   ├── dualsense-terrain-weather-spec.zh-Hans.md  # Terrain & weather appendix A (414 combinations)
-│   ├── dualsense-acceptance.zh-Hans.md         # Verification & playtest report
+│   ├── dualsense-spec.zh-Hans.md               # Full DualSense SPEC v1.2 (中文，含实机调优变更记录)
+│   ├── dualsense-terrain-weather-spec.zh-Hans.md  # Terrain & weather appendix A v0.3 (414 combinations)
+│   ├── dualsense-acceptance.zh-Hans.md         # Hardware playtest & verification report
 │   └── dualsense-matrix.csv                    # 414-row / 8,280-action software verification matrix
 ├── THIRD_PARTY.md                              # MIT & protocol attributions
 └── LICENSE                                     # MIT License
@@ -67,20 +67,20 @@ make test-dualsense-immersion test-dualsense-fx test-vibration test-assists
 - **414** terrain/weather combinations × 20 actions (**8,280** synthetic actions) passing in `test_dualsense_immersion --matrix`.
 - **31 / 31** local RomFS terrain move & landing `.bars` banks classified cleanly in `test_dualsense_fx`.
 - **14 / 14** UI localization tables verified with `0 missing` via `tools/i18n_check.py`.
-- Iteratively tuned on physical wired Sony DualSense (`VID_054C&PID_0CE6`, firmware `0x630`, Windows 11, SDL3 3.4.22).
+- **Hardware Playtest Verified** across multiple real gameplay sessions on physical wired Sony DualSense (`VID_054C&PID_0CE6`, firmware `0x630`, Windows 11, SDL3 3.4.22) — including native Bullet Time entry, melee hitstop gating, native water/swim clips, pure cold-white lightning double-flash with zero yellow leak, Champions unlock flags, and center-LED crouch/cooldown smooth hardware-fade breathing (see `docs/dualsense-spec.zh-Hans.md` v1.2 and `docs/dualsense-acceptance.zh-Hans.md`).
 
 ---
 
 ## 中文简介
 
-本仓库为 [Savage Wind Recomp](https://github.com/Revivedx/SavageWindRecomp) 提供完整的 **Sony DualSense（PS5 手柄）有线 USB 全特性适配引擎**，以独立 MIT 开源模块组织，可直接作为 `third_party/savagewind-dualsense` 子模块接入：
+本仓库为 [Savage Wind Recomp](https://github.com/Revivedx/SavageWindRecomp) 提供完整的 **Sony DualSense（PS5 手柄）有线 USB 全特性适配引擎**，已完成多轮 Windows 11 实机游玩测试验收，以独立 MIT 开源模块组织，可直接作为 `third_party/savagewind-dualsense` 子模块接入：
 
 - **自适应扳机**：平地/林克时间差异化 `0x21` 连续弓弦张力、举盾支撑与格挡加固、磁力持物牵引、主副键与左手改键同步、取消拉弓不误射、断弓防卡死，攀爬/游泳无齿轮咔哒声。
 - **左右音圈高清震动**：48 kHz 4 声道统一流，11 类地面材质区分与左右脚定位、触地起振、雨天湿路叠水花去重、飘雪阵风、滚雷低频震动、低血心跳与空精力喘息。
 - **手柄内置扬声器**：350 Hz 高通 + 0 dB 前级 + 软限幅，分层/聚焦主音箱闪避，实时从本机游戏资源预解码原生水花、游泳、泥地/布面、盾反与林克时间进入音效（雷声保留给主音箱与握把音圈）。
 - **RGB 灯带 + 5 颗白灯**：动态天气与事件优先级灯带（纯冷白蓝闪电双闪无黄色串色）；「四英杰能力」模式开局默认中心常亮 1 颗，蹲下潜行时中心灯平滑呼吸，每解锁 1 个英杰多亮 1 颗且冷却中慢速呼吸闪烁。
 
-详见 [全功能 SPEC](docs/dualsense-spec.zh-Hans.md)、[地面与天气附录](docs/dualsense-terrain-weather-spec.zh-Hans.md) 与 [实现与验收报告](docs/dualsense-acceptance.zh-Hans.md)。
+详见 [全功能 SPEC v1.2](docs/dualsense-spec.zh-Hans.md)、[地面与天气附录 v0.3](docs/dualsense-terrain-weather-spec.zh-Hans.md) 与 [实现与验收报告](docs/dualsense-acceptance.zh-Hans.md)。
 
 ---
 
