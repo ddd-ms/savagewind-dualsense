@@ -1,0 +1,13 @@
+build/
+*.exe
+*.o
+*.a
+*.dll
+*.so
+*.dylib
+*.log
+*.sav
+*.ini
+*.bak
+.DS_Store
+Thumbs.db
