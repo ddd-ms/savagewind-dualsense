@@ -1,0 +1,1564 @@
+diff --git a/Makefile b/Makefile
+index c6aa3ee..4db79bb 100644
+--- a/Makefile
++++ b/Makefile
+@@ -105,7 +105,7 @@ RT_SRC   := $(filter-out runtime/control.c runtime/control_game.c,$(wildcard run
+ RT_HDRS  := $(wildcard runtime/*.h) $(wildcard runtime/platform/*.h) $(wildcard runtime/nvn/*.h) \
+             $(wildcard runtime/nvn/maxwell/*.h) $(wildcard runtime/nvn/vulkan/*.h) \
+             $(wildcard runtime/nvn/vulkan/exec/*.h) $(wildcard runtime/ui/*.h) \
+-            $(wildcard runtime/services/*.h)
++            $(wildcard runtime/services/*.h) third_party/savagewind-dualsense/include/dualsense.h
+ UI_SRC   := $(wildcard runtime/ui/*.mm)
+ UI_OBJ   := $(patsubst runtime/%.mm,$(B)/rt/%.o,$(UI_SRC))
+ IMGUI_OBJ := $(B)/imgui/imgui.o $(B)/imgui/imgui_draw.o $(B)/imgui/imgui_tables.o $(B)/imgui/imgui_widgets.o \
+@@ -272,9 +272,14 @@ endif
+ NIGHTLY_FLAGS := $(if $(NIGHTLY),-DSW_NIGHTLY='"$(NIGHTLY)"')
+ $(shell mkdir -p $(B) && [ -f $(B)/nightly_id ] && [ "$$(cat $(B)/nightly_id)" = '$(NIGHTLY)' ] || echo '$(NIGHTLY)' > $(B)/nightly_id)
+ 
+-RT_OBJ   := $(patsubst runtime/%.c,$(B)/rt/%.o,$(RT_SRC))
+-RTFLAGS  := -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -DSW_RUNTIME -Iruntime -Iruntime/nvn -isystem third_party -isystem third_party/stb $(DEPINC) $(OSFLAGS)
+-CXXFLAGS := -O2 -g -std=c++17 -I$(IMGUI) -I$(IMGUI)/backends -Iruntime -Iruntime/nvn -isystem third_party -Ithird_party/stb $(DEPINC)
++# DualSense Immersion Engine submodule (https://github.com/ddd-ms/savagewind-dualsense, MIT)
++DUALSENSE := third_party/savagewind-dualsense
++DS_INC    := -I$(DUALSENSE)/include
++DS_OBJ    := $(B)/ds/dualsense.o $(B)/ds/dualsense_fx.o
++
++RT_OBJ   := $(patsubst runtime/%.c,$(B)/rt/%.o,$(RT_SRC)) $(DS_OBJ)
++RTFLAGS  := -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -DSW_RUNTIME -Iruntime -Iruntime/nvn $(DS_INC) -isystem third_party -isystem third_party/stb $(DEPINC) $(OSFLAGS)
++CXXFLAGS := -O2 -g -std=c++17 -I$(IMGUI) -I$(IMGUI)/backends -Iruntime -Iruntime/nvn $(DS_INC) -isystem third_party -Ithird_party/stb $(DEPINC)
+ 
+ # Optional runtime-only optimization. The generated game library keeps GENFLAGS and its build ID.
+ # Use a separate B for each mode; the stamp also rebuilds runtime objects when flags or profiles change.
+@@ -408,6 +413,10 @@ $(B)/rt/%.o: runtime/%.m $(RT_HDRS)
+ 	@mkdir -p $(dir $@)
+ 	$(CC) $(RTFLAGS) $(RUNTIME_OPTFLAGS) -fobjc-arc -c $< -o $@
+ 
++$(B)/ds/%.o: $(DUALSENSE)/src/%.c $(RT_HDRS)
++	@mkdir -p $(dir $@)
++	$(CC) $(RTFLAGS) $(RUNTIME_OPTFLAGS) -c $< -o $@
++
+ # linked to a temp file, then renamed over: a copy of the game still running keeps its (old) file - relinking in
+ # place gets running copies killed by macOS (code signature of the changed pages). The temp file keeps the real name
+ # (in a folder of its own): on Windows the import library records the name the game code library loads it by.
+@@ -654,9 +663,9 @@ test-actions: $(B)/test_actions
+ .PHONY: test-actions
+ 
+ # the Accessibility assists' arithmetic (runtime/assists.c): wear, damage, stamina drain
+-$(B)/test_assists: tools/test_assists.c runtime/assists.c runtime/settings.h
++$(B)/test_assists: tools/test_assists.c runtime/assists.c runtime/settings.h $(DUALSENSE)/include/dualsense.h
+ 	@mkdir -p $(B)
+-	$(CC) -O1 $(OSFLAGS) $(DEPINC) -Iruntime -o $@ tools/test_assists.c runtime/assists.c -lm
++	$(CC) -O1 $(OSFLAGS) $(DEPINC) -Iruntime $(DS_INC) -o $@ tools/test_assists.c runtime/assists.c -lm
+ 
+ test-assists: $(B)/test_assists
+ 	$(B)/test_assists
+@@ -673,9 +682,9 @@ test-game-opts: $(B)/test_game_opts
+ 
+ .PHONY: test-game-opts
+ 
+-$(B)/test_pc_controls: tests/test_pc_controls.c runtime/hle/input.c runtime/hle/bindings.c runtime/map_strip.c runtime/map_strip.h runtime/settings.h
++$(B)/test_pc_controls: tests/test_pc_controls.c runtime/hle/input.c runtime/hle/bindings.c runtime/map_strip.c runtime/map_strip.h runtime/settings.h $(DUALSENSE)/include/dualsense.h
+ 	@mkdir -p $(dir $@)
+-	$(CC) -O2 -ffunction-sections -fdata-sections -DSDL_STATIC_LIB $(OSFLAGS) $(DEPINC) -Iruntime -isystem third_party -o $@ $< -fuse-ld=lld -Wl,--gc-sections $(if $(filter windows,$(PLATFORM)),-Wl$(comma)--exclude-all-symbols) -lSDL3 -lm
++	$(CC) -O2 -ffunction-sections -fdata-sections -DSDL_STATIC_LIB $(OSFLAGS) $(DEPINC) -Iruntime $(DS_INC) -isystem third_party -o $@ $< -fuse-ld=lld -Wl,--gc-sections $(if $(filter windows,$(PLATFORM)),-Wl$(comma)--exclude-all-symbols) -lSDL3 -lm
+ 
+ $(B)/test_pc_settings: tests/test_pc_settings.c runtime/settings.c runtime/settings.h runtime/hle/bindings.c
+ 	@mkdir -p $(dir $@)
+@@ -794,6 +803,24 @@ test-vibration: $(B)/test_vibration
+ 
+ .PHONY: test-vibration
+ 
++$(B)/test_dualsense_fx: $(DUALSENSE)/tests/test_dualsense_fx.c $(DUALSENSE)/src/dualsense_fx.c $(DUALSENSE)/include/dualsense.h runtime/settings.h
++	@mkdir -p $(B)
++	$(CC) -O1 -Wall -Wno-unused-function $(OSFLAGS) $(DEPINC) -Iruntime $(DS_INC) -o $@ $(DUALSENSE)/tests/test_dualsense_fx.c -lpthread -lm
++
++test-dualsense-fx: $(B)/test_dualsense_fx
++	$(B)/test_dualsense_fx
++
++.PHONY: test-dualsense-fx
++
++$(B)/test_dualsense_immersion: $(DUALSENSE)/tests/test_dualsense_immersion.c $(DUALSENSE)/src/dualsense.c $(DUALSENSE)/src/dualsense_fx.c $(DUALSENSE)/include/dualsense.h runtime/vibration.h runtime/settings.h
++	@mkdir -p $(B)
++	$(CC) -O1 -Wall -Wno-unused-function -DSDL_STATIC_LIB $(OSFLAGS) $(DEPINC) -Iruntime $(DS_INC) -o $@ $(DUALSENSE)/tests/test_dualsense_immersion.c -lpthread -lm
++
++test-dualsense-immersion: $(B)/test_dualsense_immersion
++	$(B)/test_dualsense_immersion
++
++.PHONY: test-dualsense-immersion
++
+ $(B)/test_prof: tools/test_prof.c runtime/prof.c runtime/prof_sampler.c runtime/prof.h runtime/rt.h
+ 	@mkdir -p $(B)
+ 	$(CC) -O2 -std=gnu11 -Wall -Wextra -Werror $(OSFLAGS) -Iruntime -o $@ tools/test_prof.c runtime/prof.c runtime/prof_sampler.c -lpthread
+@@ -818,7 +845,7 @@ test-fault-detector:
+ # The input test includes input.c; discard its unused HLE functions and their runtime dependencies.
+ $(B)/test_input_focus: tools/test_input_focus.c tools/test_pointer_disabled.h runtime/hle/input.c $(RT_HDRS)
+ 	@mkdir -p $(B)
+-	$(CC) -O1 -ffunction-sections -fdata-sections $(OSFLAGS) $(DEPINC) -Iruntime -o $@ tools/test_input_focus.c \
++	$(CC) -O1 -ffunction-sections -fdata-sections $(OSFLAGS) $(DEPINC) -Iruntime $(DS_INC) -o $@ tools/test_input_focus.c \
+ 	    $(if $(filter macos,$(PLATFORM)),-Wl$(comma)-dead_strip,-Wl$(comma)--gc-sections) \
+ 	    $(if $(filter macos,$(PLATFORM)),-L$(SDL)/lib,$(if $(DEPS),-L$(DEPS)/lib)) -lSDL3 -lm
+ 
+@@ -833,7 +860,7 @@ TEST_LD := $(if $(filter macos,$(PLATFORM)),-Wl$(comma)-dead_strip,-Wl$(comma)--
+            $(if $(filter macos,$(PLATFORM)),-L$(SDL)/lib,$(if $(DEPS),-L$(DEPS)/lib))
+ $(B)/test_gyro_bindings: tools/test_gyro_bindings.c tools/test_pointer_disabled.h runtime/hle/input.c runtime/hle/bindings.c $(RT_HDRS)
+ 	@mkdir -p $(B)
+-	$(CC) -O1 -ffunction-sections -fdata-sections $(OSFLAGS) $(DEPINC) -Iruntime -o $@ tools/test_gyro_bindings.c \
++	$(CC) -O1 -ffunction-sections -fdata-sections $(OSFLAGS) $(DEPINC) -Iruntime $(DS_INC) -o $@ tools/test_gyro_bindings.c \
+ 	    runtime/hle/bindings.c $(TEST_LD) -lSDL3 -lm
+ 
+ $(B)/test_gyro_settings: tools/test_gyro_settings.c runtime/settings.c runtime/hle/bindings.c $(RT_HDRS)
+@@ -1365,7 +1392,7 @@ $(B)/test_quick_drop_action: tools/test_quick_drop_action.c runtime/quick_drop_a
+ 
+ $(B)/test_quick_drop_input: tools/test_quick_drop_input.c runtime/quick_drop_action.c runtime/hle/input.c tools/test_freecam_disabled.h $(RT_HDRS)
+ 	@mkdir -p $(B)
+-	$(CC) -std=gnu11 -O1 -g -ffunction-sections -fdata-sections $(OSFLAGS) $(DEPINC) -Iruntime -o $@ $< $(TEST_LD) -lm
++	$(CC) -std=gnu11 -O1 -g -ffunction-sections -fdata-sections $(OSFLAGS) $(DEPINC) -Iruntime $(DS_INC) -o $@ $< $(TEST_LD) -lm
+ 
+ $(B)/test_quick_drop_menu: tools/test_quick_drop_menu.c runtime/quick_drop.c $(RT_HDRS)
+ 	@mkdir -p $(B)
+diff --git a/docs/controls.md b/docs/controls.md
+index babcbbb..8fd85a9 100644
+--- a/docs/controls.md
++++ b/docs/controls.md
+@@ -9,13 +9,25 @@ Controller buttons, sticks and motion only control the game while its window has
+ inputs; returning reads the controller's current state. Controls > Allow Controller in background changes this so the
+ controller keeps working when you switch away; keyboard and mouse still need the window's focus.
+ 
+-Controls > Adaptive triggers (off by default): on a DualSense, the trigger that draws the bow gets heavier like a
+-string while the bow is drawn. It needs Steam Input off for the game: with it on, the game sees an Xbox controller.
++Controls > Adaptive triggers (off by default): on a DualSense, resistance follows the Bow and Guard actions,
++including alternative bindings. Letting go releases the tension. Only a shot, not cancelling the draw, plays
++the bowstring kick. If Steam Input presents an Xbox controller instead, turn it off for this game.
+ 
+ Controls > DualSense haptics (off by default): with a DualSense on a USB cable, the game's HD rumble plays on the
+ controller's own actuators, left and right, with its own frequencies. The controller must show up as a sound device with
+-four channels, as Windows and Linux do over USB; over Bluetooth the normal rumble stays. The controller's speaker is not
+-used.
++four channels, as Windows and Linux do over USB; over Bluetooth the normal rumble stays.
++
++DualSense speaker (USB) adds nearby footsteps, weather, bow and shield effects. Set the volume in Audio or
++Controls. In rain, a footstep on solid ground keeps its own sound and vibration without a second splash. Snowfall
++is a soft gust; walking on snow is a separate crunch. Ambient haptics, the light bar and the speaker are independent.
++In Champions mode the center white LED stays on at start (and slowly breathes while crouching); each unlocked
++Champion adds one outer LED (wind, fire, lightning, water), slowly breathing while on cooldown. The microphone
++indicator is not used for gameplay.
++
++Provided by the [savagewind-dualsense](https://github.com/ddd-ms/savagewind-dualsense) submodule
++(`third_party/savagewind-dualsense`). See its
++[DualSense acceptance specification (Simplified Chinese)](../third_party/savagewind-dualsense/docs/dualsense-spec.zh-Hans.md)
++for individual scenes.
+ 
+ Keyboard and mouse defaults:
+ 
+diff --git a/docs/third-party.md b/docs/third-party.md
+index f50e98a..6b67abc 100644
+--- a/docs/third-party.md
++++ b/docs/third-party.md
+@@ -2,6 +2,13 @@
+ 
+ [Back to the README](../README.md)
+ 
++- **[savagewind-dualsense](https://github.com/ddd-ms/savagewind-dualsense)** (`third_party/savagewind-dualsense`, MIT)
++  provides the DualSense Immersion Engine (USB 4-channel HD haptics, built-in speaker, adaptive triggers, dynamic
++  RGB lightbar, and 5 white player LEDs), adapting controller effects and material haptics from
++  [Pedro-Cesar-Rocha's Savage Wind fork](https://github.com/Pedro-Cesar-Rocha/rx580-SavageWindRecomp/commit/2f7f29d6ee949e33fff2e53d6dc01cd79840a778)
++  (MIT). [python-dualsense-test](https://github.com/jeffsancti/python-dualsense-test) and
++  [rdr2-dualsense](https://github.com/TochaRude/rdr2-dualsense) were references for comparing grip textures
++  and separating wind gusts from rain. No game audio is bundled.
+ - **[LAS Recomp](https://github.com/peiikai/LASRecomp)** by peiikai - the recompiler, the runtime and most of what
+   this project is built on (MIT).
+ - [Ryujinx](https://github.com/Ryujinx/Ryujinx) (MIT) - its shader decoder was the reference for instruction field
+diff --git a/runtime/assists.c b/runtime/assists.c
+index 864a85f..057c96d 100644
+--- a/runtime/assists.c
++++ b/runtime/assists.c
+@@ -6,6 +6,7 @@
+ #include <string.h>
+ 
+ #include "hle.h"
++#include "dualsense.h"
+ #include "platform.h"
+ #include "settings.h"
+ #include "rt.h"
+@@ -44,6 +45,9 @@ uint32_t rt_life_cost(uint32_t cost, int32_t life, int whose) {
+         return pct == 100 || (int32_t)cost <= 0 ? cost : (uint32_t)((uint64_t)cost * (uint32_t)pct / 100);
+     }
+     if (whose == LIFE_LINK || (int32_t)cost <= 0) return cost;
++#ifdef SW_RUNTIME
++    dualsense_hit(cost);
++#endif
+     if (g_settings.one_hit_kill) return life > (int32_t)cost ? (uint32_t)life : cost;
+     return (uint32_t)scaled((int32_t)cost, g_settings.damage_dealt);
+ }
+@@ -58,10 +62,15 @@ int rt_keep_wear(uint32_t type, int32_t newv, int32_t oldv) {
+ // _link_life): God mode keeps the old one, the multiplier scales the loss.
+ int32_t rt_link_life(int32_t oldv, int32_t newv) {
+     if (newv >= oldv) return newv;
+-    __atomic_store_n(&link_damage_ns, plat_now_ns(), __ATOMIC_RELAXED);
+     if (g_settings.god_mode) return oldv;
+     int32_t v = oldv - scaled(oldv - newv, g_settings.damage_taken);
+-    return v < 0 ? 0 : v;
++    if (v < 0) v = 0;
++    if (v >= oldv) return v;
++    __atomic_store_n(&link_damage_ns, plat_now_ns(), __ATOMIC_RELAXED);
++#ifdef SW_RUNTIME
++    dualsense_hurt(oldv - v);
++#endif
++    return v;
+ }
+ 
+ // Infinite stamina and stamina drain multiplier: the stamina setter keeps the old value or scales the drain (#968).
+@@ -72,12 +81,20 @@ uint32_t rt_stamina(uint32_t oldv, uint32_t newv) {
+     if (g_settings.infinite_stamina) return oldv;
+     int pct = g_settings.stamina_drain;
+     if (pct <= 0) return oldv;
+-    if (pct == 100) return newv;
++    if (pct == 100) {
++#ifdef SW_RUNTIME
++        if (n <= 0.0f && o > 0.0f) dualsense_exhausted();
++#endif
++        return newv;
++    }
+     float s = o - (o - n) * ((float)pct / 100.0f);
+     // The game empties the wheel by storing 0 (its drain clamped there), and only an empty wheel tires Link out. Scaled,
+     // that store took only part of what was left, every frame again: the wheel showed empty but never reached 0, and
+     // Link ran on forever (#1530). Below one unit (a wheel is 1000) it is empty.
+     if (s < 0.0f || (n <= 0.0f && s < 1.0f)) s = 0.0f;
++#ifdef SW_RUNTIME
++    if (s <= 0.0f && o > 0.0f) dualsense_exhausted();
++#endif
+     uint32_t out;
+     memcpy(&out, &s, 4);
+     return out;
+@@ -87,6 +104,9 @@ uint32_t rt_stamina(uint32_t oldv, uint32_t newv) {
+ // state (tools/patches.py _just_avoid_time). The parameter is in seconds; at 100% the game's own value stays,
+ // and at 0 (Off) there are no perfect dodges and no Flurry Rush.
+ float rt_just_avoid_time(float time) {
++#ifdef SW_RUNTIME
++    dualsense_note_dodge();
++#endif
+     int pct = g_settings.perfect_dodge_window;
+     if (pct <= 0) return 0.0f;
+     if (pct <= 100) return time;
+@@ -99,6 +119,9 @@ float rt_just_avoid_time(float time) {
+ // attack check in the same action. The flag itself lives as long as the action does, so a window of the runtime's own
+ // counts game frames past the animation, under a hard 2-second cap.
+ void rt_guard_just_begin(void) {
++#ifdef SW_RUNTIME
++    dualsense_note_guard_just();
++#endif
+     guard_just_frame = 0;
+     guard_just_active = true;
+     int pct = g_settings.perfect_guard_window;
+diff --git a/runtime/control_settings.c b/runtime/control_settings.c
+index ad924ec..ddb131c 100644
+--- a/runtime/control_settings.c
++++ b/runtime/control_settings.c
+@@ -41,6 +41,11 @@ static const Setting settings[] = {
+     I(perf_overlay, 0, PERF_FULL, "off|fps|full"), I(fps_limit, 0, 360, NULL), B(fps_display),
+     I(vsync, 0, VSYNC_COUNT - 1, "on|fast|adaptive|off"), B(dpad_move), B(menu_wrap), B(menu_xbox_ab), B(game_menu_swap_ab), B(freecam_sticks), B(guide_menu_button),
+     B(controller_unfocused), B(disable_keyboard), B(prompts_follow), B(rumble), B(adaptive_triggers), B(dualsense_haptics),
++    I(dualsense_speaker_mode, 0, DS_SPEAKER_COUNT - 1, "off|layered|focused"),
++    I(dualsense_speaker_volume, DS_SPEAKER_VOL_MIN, DS_SPEAKER_VOL_MAX, NULL),
++    B(dualsense_ambient_haptics),
++    I(dualsense_lightbar, 0, DS_LIGHTBAR_COUNT - 1, "off|dynamic|health"),
++    I(dualsense_player_leds, 0, DS_PLED_COUNT - 1, "default|champions|stamina"),
+     I(outline_enemies, 0, OUTLINE_COLOURS - 1, "off|red|orange|yellow|green|cyan|blue|pink|white"),
+     I(outline_items, 0, OUTLINE_COLOURS - 1, "off|red|orange|yellow|green|cyan|blue|pink|white"), I(outline_width, 1, 8, NULL),
+     I(screen_filter, 0, FILTER_COUNT - 1,
+diff --git a/runtime/framepace.h b/runtime/framepace.h
+index 6dc2c6e..4bc68f6 100644
+--- a/runtime/framepace.h
++++ b/runtime/framepace.h
+@@ -46,6 +46,7 @@ void rt_vfr_update(uint64_t vfr);
+ uint64_t framepace_game_frame(void);
+ // The game's last step in 30 fps frames (its VFR ratio: 1 at 30 fps, 0.5 at 60, 0.25 at 120)
+ float framepace_frame_ratio(void);
++bool framepace_slowmo(void);  // true while Bullet Time / Flurry Rush slows ksys::VFR delta_frame
+ uint64_t framepace_shown_frame(void);  // (the game's frames that were presented: one per present, paused too)
+ 
+ // SAVAGEWIND_SCRIPT_CLOCK=1: the frame number test scripts use, in 30ths of a second (once per presented frame);
+diff --git a/runtime/hle/bindings.c b/runtime/hle/bindings.c
+index 698c99b..8cbd9a8 100644
+--- a/runtime/hle/bindings.c
++++ b/runtime/hle/bindings.c
+@@ -896,13 +896,13 @@ static bool act_held_host(int id, int (*held)(int scancode), uint32_t host) {
+ // as it is: the two are the same key then.
+ static uint64_t act_trigger_buttons(uint64_t raw, int (*held)(int scancode), uint32_t host) {
+     uint64_t custom = a_custom;
+-    if (custom >> 13 & 1) {
++    if (custom >> ACT_GUARD & 1) {
+         raw &= ~(1ull << BIND_ZL);
+-        if (act_held_host(13, held, host)) raw |= 1ull << BIND_ZL;
++        if (act_held_host(ACT_GUARD, held, host)) raw |= 1ull << BIND_ZL;
+     }
+-    if (custom >> 18 & 1) {
++    if (custom >> ACT_BOW & 1) {
+         raw &= ~(1ull << BIND_ZR);
+-        if (act_held_host(18, held, host)) raw |= 1ull << BIND_ZR;
++        if (act_held_host(ACT_BOW, held, host)) raw |= 1ull << BIND_ZR;
+     }
+     return raw;
+ }
+diff --git a/runtime/hle/dualsense_haptics.c b/runtime/hle/dualsense_haptics.c
+index 671b8e6..d5d55f2 100644
+--- a/runtime/hle/dualsense_haptics.c
++++ b/runtime/hle/dualsense_haptics.c
+@@ -1,106 +1,9 @@
+-// Controls > DualSense haptics (settings.h dualsense_haptics, #1676): the game's HD rumble on a wired DualSense's two
+-// actuators, with its own frequencies, in place of SDL's two emulated motors.
+-//
+-// Over USB the controller is also a sound card with four channels: 1 and 2 are its speaker and headphones, 3 and 4 move
+-// the left and right actuator. The game sends each side a low and a high band, a frequency and an amplitude for each
+-// (hle/vibration.c), and those two sines are what is played there; the first two channels stay silent. SDL's rumble has to
+-// be at zero meanwhile (its emulation mutes the actuators' sound), which vibration_update sees to. Over Bluetooth there is
+-// no such sound card: SDL's rumble as before.
+-#include <SDL3/SDL.h>
+-#include <math.h>
+-#include <string.h>
+-
+-#include "../rt.h"
+-#include "../settings.h"
++// Controls > DualSense haptics: delegates to the unified DualSense Immersion Engine (runtime/hle/dualsense.c)
++// so only ONE 4-channel 48 kHz USB audio stream and ONE HID effect sender ever exist.
++#include "dualsense.h"
+ #include "../vibration.h"
+ 
+-#define RATE 48000
+-#define TAU 6.283185307179586f
+-
+-static SDL_AudioStream *stream;
+-static SDL_AudioDeviceID device;
+-static uint64_t next_try;
+-
+-typedef struct { float phase, amp; } Osc;
+-
+-static float osc(Osc *o, float freq, float amp, float slew) {
+-    o->amp += (amp - o->amp) * slew;
+-    o->phase += freq * (TAU / RATE);
+-    if (o->phase > TAU) o->phase -= TAU;
+-    return sinf(o->phase) * o->amp;
+-}
+-
+-static float band(float f, float lo, float hi, float def) { return !isfinite(f) || f <= 0 ? def : f < lo ? lo : f > hi ? hi : f; }
+-
+-static void SDLCALL feed(void *user, SDL_AudioStream *s, int need, int total) {
+-    (void)user, (void)total;
+-    static Osc o[2][2];
+-    static const uint32_t handle[2] = {3, 0x10003};  // (hid_vibration_handles: left, right)
+-    float buf[256 * 4], k = (float)g_settings.rumble_strength / 100.0f;
+-    VibrationValue v[2] = {vibration_get(handle[0]), vibration_get(handle[1])};
+-    while (need > 0) {
+-        int n = need / (int)(4 * sizeof *buf) + 1;
+-        if (n > 256) n = 256;
+-        for (int i = 0; i < n; i++) {
+-            buf[4 * i] = buf[4 * i + 1] = 0;
+-            for (int side = 0; side < 2; side++) {
+-                // (amplitudes follow in about 2 ms: a step would click)
+-                float x = osc(&o[side][0], band(v[side].low_frequency, 40, 626, 160), v[side].low_amplitude * k, 0.01f) +
+-                          osc(&o[side][1], band(v[side].high_frequency, 81, 1253, 320), v[side].high_amplitude * k, 0.01f);
+-                buf[4 * i + 2 + side] = x > 1 ? 1 : x < -1 ? -1 : x;
+-            }
+-        }
+-        int bytes = n * 4 * (int)sizeof *buf;
+-        SDL_PutAudioStreamData(s, buf, bytes);
+-        need -= bytes;
+-    }
+-}
+-
+-static SDL_AudioDeviceID find(void) {
+-    int n = 0;
+-    SDL_AudioDeviceID *ids = SDL_GetAudioPlaybackDevices(&n), found = 0;
+-    for (int i = 0; ids && i < n && !found; i++) {
+-        const char *name = SDL_GetAudioDeviceName(ids[i]);
+-        SDL_AudioSpec spec;
+-        if (name && (strstr(name, "DualSense") || strstr(name, "Wireless Controller")) &&
+-            SDL_GetAudioDeviceFormat(ids[i], &spec, NULL) && spec.channels >= 4)
+-            found = ids[i];
+-    }
+-    SDL_free(ids);
+-    return found;
+-}
+-
+-static void stop(void) {
+-    if (!stream) return;
+-    SDL_DestroyAudioStream(stream);  // (and its device: SDL_OpenAudioDeviceStream's)
+-    stream = NULL, device = 0;
+-}
+-
+ bool dualsense_haptics(SDL_Gamepad *pad) {
+-    bool want = pad && g_settings.dualsense_haptics && g_settings.rumble && SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS5 &&
+-                SDL_GetGamepadConnectionState(pad) != SDL_JOYSTICK_CONNECTION_WIRELESS;
+-    if (!want) {
+-        stop();
+-        next_try = 0;
+-        return false;
+-    }
+-    uint64_t now = SDL_GetTicks();
+-    if (now < next_try) return stream != NULL;
+-    next_try = now + 2000;  // (looked at again now and then: its sound card comes and goes with the cable)
+-    static bool audio;
+-    if (!audio) audio = SDL_InitSubSystem(SDL_INIT_AUDIO);
+-    SDL_AudioDeviceID id = audio ? find() : 0;
+-    if (stream && id == device) return true;
+-    stop();
+-    static int told;
+-    if (!id) {
+-        if (told != 1) told = 1, LOG("[input] DualSense haptics: no four-channel sound device of the controller (USB only)\n");
+-        return false;
+-    }
+-    SDL_AudioSpec spec = {SDL_AUDIO_F32, 4, RATE};
+-    stream = SDL_OpenAudioDeviceStream(id, &spec, feed, NULL);
+-    if (stream && SDL_ResumeAudioStreamDevice(stream)) device = id;
+-    else stop();
+-    if (told != 2) told = 2, LOG("[input] DualSense haptics: %s\n", stream ? "on" : SDL_GetError());
+-    return stream != NULL;
++    if (!pad) return false;
++    return dualsense_is_hd_active(pad);
+ }
+diff --git a/runtime/hle/framepace.c b/runtime/hle/framepace.c
+index 488966f..8684ae4 100644
+--- a/runtime/hle/framepace.c
++++ b/runtime/hle/framepace.c
+@@ -640,8 +640,14 @@ typedef struct {
+ } PhysWorld;
+ static PhysWorld g_phys[PHYS_WORLDS];
+ static int g_phys_tick = -1;
++static bool g_slowmo;
+ 
+-RT_ON_RESET(phys_tick_reset) { memset(g_phys, 0, sizeof g_phys); }
++bool framepace_slowmo(void) { return __atomic_load_n(&g_slowmo, __ATOMIC_RELAXED); }
++
++RT_ON_RESET(phys_tick_reset) {
++    memset(g_phys, 0, sizeof g_phys);
++    __atomic_store_n(&g_slowmo, false, __ATOMIC_RELAXED);
++}
+ 
+ static PhysWorld *phys_world(uint64_t world, bool add) {
+     for (int i = 0; i < PHYS_WORLDS; i++) {
+@@ -849,6 +855,29 @@ void rt_vfr_update(uint64_t vfr) {
+     game_opt_tick();
+     clock_probe(vfr);
+     log_screens();
++    {
++        extern bool freecam_active(void);
++        bool play_now = !*(uint32_t *)(uintptr_t)PAUSE_STATE && !in_menu() && !in_event() &&
++                        !framepace_loading_ui() && !framepace_dialogue_ui() && !freecam_active();
++        bool slot0_slow = false;
++        if (play_now) {
++            // BotW ksys::VFR time-multiplier slots (+0x78 count, +0x80 pointer to 0x0C-byte entries):
++            // slot 0 (+0x04 current, +0x08 target) is the Player Bullet Time / Flurry Rush multiplier checked
++            // directly by BotW's own Player::isInSlowTime() (1.9.0 0x7000cbdfac).
++            // Do NOT fall back to merged delta_frame (+0x98), which also drops on melee hitstop / enemy kill freezes.
++            uint32_t nslots = VF(uint32_t, vfr, 0x78);
++            uint64_t slots = VF(uint64_t, vfr, 0x80);
++            uint64_t heap_top = HEAP_BASE + kernel_heap_size();
++            if (nslots > 0 && nslots <= 32 && slots >= HEAP_BASE && slots + 0x0C <= heap_top) {
++                float cur0 = *(const volatile float *)(uintptr_t)(slots + 0x04);
++                float tgt0 = *(const volatile float *)(uintptr_t)(slots + 0x08);
++                if ((isfinite(cur0) && cur0 > 1e-4f && cur0 < 0.90f) ||
++                    (isfinite(tgt0) && tgt0 > 1e-4f && tgt0 < 0.90f))
++                    slot0_slow = true;
++            }
++        }
++        __atomic_store_n(&g_slowmo, slot0_slow, __ATOMIC_RELAXED);
++    }
+     extern void input_cam_frame(float ratio);  // runtime/hle/input.c: the mouse's motion in the frame, for the cameras
+     if (!framepace_on()) {
+         g_frame_ratio = VF(float, vfr, VFR_RATIO);
+diff --git a/runtime/hle/input.c b/runtime/hle/input.c
+index 12c26cf..6430aa2 100644
+--- a/runtime/hle/input.c
++++ b/runtime/hle/input.c
+@@ -24,6 +24,7 @@
+ #include "../motion.h"
+ #include "../pc_gyro_scene.h"
+ #include "../vibration.h"
++#include "dualsense.h"
+ #include "../framepace.h"
+ #include "../prof.h"
+ #include "../pc_cursor.h"
+@@ -296,8 +297,17 @@ static void recompute_pad(void) {
+     if (pad && !host_test) {
+         for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++)
+             if (SDL_GetGamepadButton(pad, (SDL_GamepadButton)i)) host |= 1u << i;
++#ifdef SW_RUNTIME
++        for (int side = 0; side < 2; side++) {
++            int axis = SDL_GetGamepadAxis(pad, side ? SDL_GAMEPAD_AXIS_RIGHT_TRIGGER : SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
++            bool pulled;
++            if (!dualsense_trigger_pulled(pad, side, axis, &pulled)) pulled = axis > 16000;
++            if (pulled) host |= 1u << (side ? PADB_RTRIGGER : PADB_LTRIGGER);
++        }
++#else
+         if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) host |= 1u << PADB_LTRIGGER;
+         if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) host |= 1u << PADB_RTRIGGER;
++#endif
+     }
+     {   // The free camera (hle/freecam.c): both stick clicks together turn it on and off (with the Controls option off they
+         // only turn it off); while it is on the controller moves it and the game sees the controller at rest
+@@ -479,6 +489,9 @@ void input_cam_frame(float ratio) {
+     pc_cursor_frame();
+     pc_menu_active = framepace_menu_ui() || framepace_title_ui() || pc_cursor_active();
+     if (pc_menu_active) pc_bow_wanted = false;
++#ifdef SW_RUNTIME
++    dualsense_frame(pc_menu_active);
++#endif
+     pc_gyro_scene_tick();
+     if (dualstick_on()) {  // (ratio: this frame's length in 30 fps frames)
+         uint64_t held = pad_buttons;
+@@ -680,24 +693,43 @@ static uint32_t bow_settled(uint32_t state, uint64_t now) {
+     return now > since && now - since > 1500000000ull ? BOW_IDLE : BOW_SHOT;
+ }
+ 
+-// (guest memory read as it is, checked to lie in the heap)
+-static uint32_t bow_state(void) {
++// (guest memory read as it is, overflow-safe heap bounds check; pure read-only so render thread can call input_aiming)
++static uint32_t bow_raw_state(void) {
+     if (!g_site.player_info || !g_game_version || strcmp(g_game_version, "1.9.0")) return BOW_IDLE;
+     uint64_t pinfo = *(const volatile uint64_t *)(uintptr_t)g_site.player_info;
+-    if (pinfo < HEAP_BASE || pinfo + 0x68 > HEAP_BASE + HEAP_MAX) return BOW_IDLE;
++    if (pinfo < HEAP_BASE || pinfo > HEAP_BASE + HEAP_MAX - 0x68) return BOW_IDLE;
+     uint64_t player = *(const volatile uint64_t *)(uintptr_t)(pinfo + 0x60);
+-    if (player < HEAP_BASE || player + 0x1f90 > HEAP_BASE + HEAP_MAX) return BOW_IDLE;
+-    return bow_settled(*(const volatile uint32_t *)(uintptr_t)(player + 0x1f8c), plat_now_ns());
++    if (player < HEAP_BASE || player > HEAP_BASE + HEAP_MAX - 0x1f90) return BOW_IDLE;
++    return *(const volatile uint32_t *)(uintptr_t)(player + 0x1f8c);
++}
++
++static uint32_t bow_state(void) {
++    return bow_settled(bow_raw_state(), plat_now_ns());
+ }
+ 
+-// The trigger that holds the string (vibration.h TENSION_*): the one ZR is on, while the bow is drawn. Not once the
+-// arrow is off: nothing holds the string then
++static bool magnesis_holding(void);
++
++// The trigger that holds the string (vibration.h TENSION_*): the one Bow is on, while the bow is drawn. Not once the
++// arrow is off: nothing holds the string then. Runs exclusively on the main thread before vibration_update(), so
++// DualSense bow-state transitions and trigger-side binding stay single-threaded and race-free.
+ static int bow_tension(void) {
+-    if (!g_settings.adaptive_triggers || !pad) return TENSION_NONE;
++    uint32_t raw = bow_raw_state();
++    uint64_t now = plat_now_ns();
++#ifdef SW_RUNTIME
++    int t = TENSION_NONE;
++    if (pad && SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS5) {
++        t = dualsense_bind_triggers(act_effective(BIND_DEV_PAD, ACT_BOW, NULL), g_act_pad2[ACT_BOW],
++                                    act_effective(BIND_DEV_PAD, ACT_GUARD, NULL), g_act_pad2[ACT_GUARD],
++                                    g_settings.adaptive_triggers && magnesis_holding());
++        dualsense_bow_state(raw, now);
++    }
++#else
+     int host = g_bind_pad[BIND_ZR];
+     int t = host == PADB_RTRIGGER ? TENSION_RIGHT : host == PADB_LTRIGGER ? TENSION_LEFT : TENSION_NONE;
++#endif
++    if (!g_settings.adaptive_triggers || !pad) return TENSION_NONE;
+     if (!t) return TENSION_NONE;
+-    uint32_t bow = bow_state();
++    uint32_t bow = bow_settled(raw, now);
+     return bow != BOW_IDLE && bow != BOW_SHOT ? t : TENSION_NONE;
+ }
+ 
+@@ -707,7 +739,7 @@ static int bow_tension(void) {
+ static bool magnesis_holding(void) {
+     if (!g_game_version || strcmp(g_game_version, "1.9.0")) return false;
+     uint64_t mgr = *(const volatile uint64_t *)(uintptr_t)0x7001e15f18ull;
+-    if (mgr < HEAP_BASE || mgr + 0x340 > HEAP_BASE + HEAP_MAX) return false;
++    if (mgr < HEAP_BASE || mgr > HEAP_BASE + HEAP_MAX - 0x340) return false;
+     return *(const volatile uint64_t *)(uintptr_t)(mgr + 0x318) != 0;
+ }
+ 
+diff --git a/runtime/hle/vibration.c b/runtime/hle/vibration.c
+index 86d8797..83f6b17 100644
+--- a/runtime/hle/vibration.c
++++ b/runtime/hle/vibration.c
+@@ -46,6 +46,12 @@ VibrationValue vibration_get(uint32_t handle) {
+     return v;
+ }
+ 
++void vibration_values(VibrationValue out[2]) {
++    pthread_mutex_lock(&lock);
++    for (int i = 0; i < 2; i++) out[i] = permitted && g_settings.rumble ? values[i] : (VibrationValue){0, 160, 0, 320};
++    pthread_mutex_unlock(&lock);
++}
++
+ void vibration_clear(void) {
+     pthread_mutex_lock(&lock);
+     for (int i = 0; i < 2; i++) values[i] = (VibrationValue){0, 160, 0, 320};
+@@ -149,8 +155,17 @@ static void *rumble_worker(void *arg) {
+     return NULL;
+ }
+ 
++static bool (*g_ds_on_update)(SDL_Gamepad *, bool, int);
++static void (*g_ds_on_closed)(SDL_Gamepad *);
++
++void vibration_set_dualsense_hooks(bool (*on_update)(SDL_Gamepad *, bool, int), void (*on_closed)(SDL_Gamepad *)) {
++    g_ds_on_update = on_update;
++    g_ds_on_closed = on_closed;
++}
++
+ void vibration_pad_closed(SDL_Gamepad *gone) {
+     if (!gone) return;
++    if (g_ds_on_closed) g_ds_on_closed(gone);
+     pthread_mutex_lock(&rumble_lock);
+     if (req_pad == gone) {
+         req_pad = NULL;
+@@ -180,8 +195,12 @@ void vibration_update(SDL_Gamepad *pad, bool focused, int tension) {
+         last_ms = 0;
+         last_tension = TENSION_NONE;
+     }
+-    bool haptics = dualsense_haptics(pad);
++    bool ds_managed = g_ds_on_update != NULL;
++    bool haptics = ds_managed ? g_ds_on_update(pad, focused, tension) : dualsense_haptics(pad);
+     if (!pad) return;
++    // When the unified DualSense engine manages PS5 controllers, it owns ALL SDL_SendGamepadEffect writes on its
++    // single coalesced worker thread so vibration.c never fights it.
++    if (ds_managed && SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS5) tension = TENSION_NONE;
+     if (!focused || !g_settings.adaptive_triggers || SDL_GetGamepadType(pad) != SDL_GAMEPAD_TYPE_PS5) tension = TENSION_NONE;
+     pthread_mutex_lock(&lock);
+     float scale = (float)g_settings.rumble_strength / 100.0f;
+diff --git a/runtime/input_bind.h b/runtime/input_bind.h
+index 147b0b9..6a1c44d 100644
+--- a/runtime/input_bind.h
++++ b/runtime/input_bind.h
+@@ -167,6 +167,8 @@ int act_effective(int dev, int id, int *how);
+ // rune is out)
+ bool act_asked_within(int id, unsigned ms);
+ #define ACT_SPRINT 12  // (the game's action numbers: "Sprint", bindings.c k_act_names)
++#define ACT_GUARD 13
++#define ACT_BOW 18
+ #define ACT_LOWER_SHIELD 9  // ("Lower shield": also puts the weapon away)
+ #define ACT_CANCEL 14
+ #define ACT_CROUCH 17
+diff --git a/runtime/music_volume.c b/runtime/music_volume.c
+index 3275485..6eeb5fc 100644
+--- a/runtime/music_volume.c
++++ b/runtime/music_volume.c
+@@ -13,6 +13,7 @@
+ // renderer and on our audren:u mixer alike. Cutscene streams (Event*, Demo*) mix music with sound effects and stay as they
+ // are, whatever the volumes (scene_path): the sound effects' volume took the music of the cutscenes with it.
+ #include "music_volume.h"
++#include "dualsense.h"
+ #include "hle.h"
+ #include "settings.h"
+ #include "tilinkbeats.h"
+@@ -66,8 +67,9 @@ bool scene_path(const char *path) {
+ static uint64_t g_coef[COEF_CAP];
+ static uint64_t g_voice_coef[COEF_CAP];
+ static uint64_t g_scene_coef[COEF_CAP];
++static uint64_t g_bm_coef[COEF_CAP];
+ static int g_ncoef;
+-static int g_nvoice_coef, g_nscene_coef;
++static int g_nvoice_coef, g_nscene_coef, g_nbm_coef;
+ static int g_dirty;   // a voice acquired or a table noted since: music_voice_changed looks again
+ 
+ static uint64_t coef_hash(const uint8_t *k) {
+@@ -167,6 +169,10 @@ int music_note_file(const char *path, const uint8_t *data, size_t size) {
+     size_t pl = strlen(path);
+     pthread_mutex_lock(&g_lock);
+     int found = pl > 6 && !strcasecmp(path + pl - 6, ".bfstm") ? note_bfstm(data, size, dst, cnt) : note_bars(data, size, dst, cnt);
++    if (strstr(path, "OmenOfBloodyMoon")) {
++        if (pl > 6 && !strcasecmp(path + pl - 6, ".bfstm")) note_bfstm(data, size, g_bm_coef, &g_nbm_coef);
++        else note_bars(data, size, g_bm_coef, &g_nbm_coef);
++    }
+     int total = *cnt;
+     pthread_mutex_unlock(&g_lock);
+     static int logged;
+@@ -196,10 +202,13 @@ typedef struct {
+     float asked;     // the volume the game set (1 until it sets one: nn::audio's start value)
+     float applied;   // the gain the voice's volume carries now (1: as the game set it)
+     uint8_t kind;    // VOICE_*
++    uint8_t is_bm;   // Blood Moon omen BGM voice
+ } Voice;
+ static Voice g_voice[VOICE_CAP];
+ static int g_nvoice;
++static int g_bm_voices;
+ static float g_seen_music = 1.0f, g_seen_voice = 1.0f, g_seen_sfx = 1.0f;   // the gains music_voice_changed last applied
++static uint32_t g_seen_spk_epoch;
+ 
+ static int voice_index(uint64_t voice) {   // g_lock held
+     for (int i = 0; i < g_nvoice; i++)
+@@ -231,40 +240,72 @@ static float kind_gain(uint8_t kind) {
+ 
+ void music_voice_set(uint64_t voice, const int16_t *coefs) {
+     if (coefs) tilinkbeats_voice(coefs);   // (the Master Cycle Zero's vanishing sound: runtime/tilinkbeats_cycle.c)
++#ifdef SW_RUNTIME
++    dualsense_speaker_on_voice(voice, coefs);
++#endif
+     pthread_mutex_lock(&g_lock);
+     int i = voice_index(voice);
+     if (!coefs || all_zero((const uint8_t *)coefs)) {   // not ADPCM: a slot reused by another kind of voice
+-        if (i >= 0) g_voice[i] = g_voice[--g_nvoice];
++        if (i >= 0) {
++            if (g_voice[i].is_bm && g_bm_voices > 0) g_bm_voices--;
++            g_voice[i] = g_voice[--g_nvoice];
++        }
+     } else {
++        if (i >= 0 && g_voice[i].is_bm && g_bm_voices > 0) g_bm_voices--;
+         if (i < 0 && g_nvoice < VOICE_CAP) i = g_nvoice++;
+         if (i >= 0) {
+             uint64_t h = coef_hash((const uint8_t *)coefs);
+             uint8_t k = classify_hash(h);
+-            g_voice[i] = (Voice){voice, h, 1.0f, 1.0f, k};
++            uint8_t bm = hash_known_in(g_bm_coef, h) ? 1 : 0;
++            if (bm) g_bm_voices++;
++            g_voice[i] = (Voice){voice, h, 1.0f, 1.0f, k, bm};
+             __atomic_store_n(&g_dirty, 1, __ATOMIC_RELAXED);   // its start volume may need the gain
+             static int logged;
+             if (k == VOICE_MUSIC && logged++ < 16)
+                 LOG("[music] voice %llx acquired as music (%d ADPCM voices tracked)\n", (unsigned long long)voice, g_nvoice);
+         }
+     }
++    int bm_now = g_bm_voices;
+     pthread_mutex_unlock(&g_lock);
++#ifdef SW_RUNTIME
++    dualsense_set_blood_moon(bm_now > 0);
++#else
++    (void)bm_now;
++#endif
+ }
+ 
+ void music_voice_drop(uint64_t voice) {
++#ifdef SW_RUNTIME
++    dualsense_speaker_drop_voice(voice);
++#endif
+     pthread_mutex_lock(&g_lock);
+     int i = voice_index(voice);
+-    if (i >= 0) g_voice[i] = g_voice[--g_nvoice];
++    if (i >= 0) {
++        if (g_voice[i].is_bm && g_bm_voices > 0) g_bm_voices--;
++        g_voice[i] = g_voice[--g_nvoice];
++    }
++    int bm_now = g_bm_voices;
+     pthread_mutex_unlock(&g_lock);
++#ifdef SW_RUNTIME
++    dualsense_set_blood_moon(bm_now > 0);
++#else
++    (void)bm_now;
++#endif
+ }
+ 
+ int music_voice_volume(uint64_t voice, float asked, float *out) {
++#ifdef SW_RUNTIME
++    float spk_duck = dualsense_speaker_voice_duck(voice);
++#else
++    float spk_duck = 1.0f;
++#endif
+     pthread_mutex_lock(&g_lock);
+     int i = voice_index(voice), hit = 0;
+     if (i >= 0) {
+         Voice *v = &g_voice[i];
+         if (v->kind == VOICE_SFX) v->kind = classify_hash(v->hash);
+         v->asked = asked;   // (recorded so sliders rescaling later know the game's level)
+-        float g = kind_gain(v->kind);
++        float g = kind_gain(v->kind) * spk_duck;
+         v->applied = g;
+         if (v->kind != VOICE_SFX || g != 1.0f) {
+             *out = asked * g;
+@@ -279,8 +320,14 @@ int music_voice_changed(uint64_t *voice, float *vol, int max) {
+     float gm = music_gain(g_settings.music_volume);
+     float gv = volume_gain(g_settings.voice_volume);
+     float gs = volume_gain(g_settings.sfx_volume);
++#ifdef SW_RUNTIME
++    uint32_t spk_epoch = dualsense_speaker_duck_epoch();
++#else
++    uint32_t spk_epoch = 0;
++#endif
+     // (read without the lock: a change is seen at a later update at worst)
+-    if (gm == g_seen_music && gv == g_seen_voice && gs == g_seen_sfx && !__atomic_load_n(&g_dirty, __ATOMIC_RELAXED)) return 0;
++    if (gm == g_seen_music && gv == g_seen_voice && gs == g_seen_sfx && spk_epoch == g_seen_spk_epoch &&
++        !__atomic_load_n(&g_dirty, __ATOMIC_RELAXED)) return 0;
+     pthread_mutex_lock(&g_lock);
+     __atomic_store_n(&g_dirty, 0, __ATOMIC_RELAXED);
+     int n = 0;
+@@ -288,6 +335,9 @@ int music_voice_changed(uint64_t *voice, float *vol, int max) {
+         Voice *v = &g_voice[i];
+         if (v->kind == VOICE_SFX) v->kind = classify_hash(v->hash);
+         float g = v->kind == VOICE_MUSIC ? gm : v->kind == VOICE_VOICE ? gv : v->kind == VOICE_SCENE ? 1.0f : gs;
++#ifdef SW_RUNTIME
++        g *= dualsense_speaker_voice_duck(v->voice);
++#endif
+         if (v->applied == g) continue;
+         if (n == max) {   // the rest at the next update
+             __atomic_store_n(&g_dirty, 1, __ATOMIC_RELAXED);
+@@ -296,7 +346,7 @@ int music_voice_changed(uint64_t *voice, float *vol, int max) {
+         voice[n] = v->voice, vol[n++] = v->asked * g, v->applied = g;
+     }
+     int changed = gm != g_seen_music || gv != g_seen_voice || gs != g_seen_sfx;
+-    g_seen_music = gm, g_seen_voice = gv, g_seen_sfx = gs;
++    g_seen_music = gm, g_seen_voice = gv, g_seen_sfx = gs, g_seen_spk_epoch = spk_epoch;
+     pthread_mutex_unlock(&g_lock);
+     if (changed) LOG("[audio] volume m=%d%% v=%d%% sfx=%d%%: %d voice(s) updated\n",
+                      g_settings.music_volume, g_settings.voice_volume, g_settings.sfx_volume, n);
+@@ -307,6 +357,10 @@ int music_voice_changed(uint64_t *voice, float *vol, int max) {
+ RT_ON_RESET(music_voices_reset) {
+     pthread_mutex_lock(&g_lock);
+     g_nvoice = 0;
+-    g_seen_music = g_seen_voice = g_seen_sfx = 1.0f, g_dirty = 0;
++    g_bm_voices = 0;
++    g_seen_music = g_seen_voice = g_seen_sfx = 1.0f, g_seen_spk_epoch = 0, g_dirty = 0;
+     pthread_mutex_unlock(&g_lock);
++#ifdef SW_RUNTIME
++    dualsense_set_blood_moon(false);
++#endif
+ }
+diff --git a/runtime/services/audio.c b/runtime/services/audio.c
+index c82e474..9c5dd15 100644
+--- a/runtime/services/audio.c
++++ b/runtime/services/audio.c
+@@ -17,6 +17,7 @@
+ #include "../prof.h"
+ #include "../shrine_sensor.h"
+ #include "../music_volume.h"
++#include "dualsense.h"
+ 
+ // ------------------------------------------------------------------ audren: a CPU mixer modelled on
+ // Ryujinx's AudioRenderer (VoiceState / DataSourceHelper / StateUpdater, copies in notes/ryujinx_audio).
+@@ -973,6 +974,12 @@ static void request_update(Renderer *r, IpcReq *req, IpcResp *resp) {
+     (void)resp;
+ }
+ 
++static _Atomic bool g_default_audio_is_dualsense;
++
++bool audio_default_is_dualsense(void) {
++    return atomic_load_explicit(&g_default_audio_is_dualsense, memory_order_relaxed);
++}
++
+ // The renderer's output: a float SDL stream (NULL without a device or with SAVAGEWIND_NO_AUDIO), and with
+ // SAVAGEWIND_AUDIO_WAV=<file> a recording of it.
+ static SDL_AudioStream *output_open(uint32_t rate, uint32_t ch, FILE **wav) {
+@@ -988,6 +995,9 @@ static SDL_AudioStream *output_open(uint32_t rate, uint32_t ch, FILE **wav) {
+     SDL_AudioSpec spec = {SDL_AUDIO_F32, (int)ch, (int)rate};
+     SDL_AudioStream *st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+     if (!st) { LOG("[audren] SDL audio open failed: %s\n", SDL_GetError()); return NULL; }
++    const char *dname = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(st));
++    bool is_ds = dname && (SDL_strcasestr(dname, "DualSense") || SDL_strcasestr(dname, "Wireless Controller"));
++    atomic_store_explicit(&g_default_audio_is_dualsense, is_ds, memory_order_relaxed);
+     if (getenv("SAVAGEWIND_AUDIO_GAIN")) SDL_SetAudioStreamGain(st, (float)atof(getenv("SAVAGEWIND_AUDIO_GAIN")));
+     SDL_ResumeAudioStreamDevice(st);
+     return st;
+@@ -1280,6 +1290,7 @@ static void sdk_sensor_volume(uint64_t list) {
+ static void sdk_process(Cpu *c) {
+     uint64_t list = *(const uint64_t *)(uintptr_t)c->x[0], lr = c->x[30];
+     sdk_sensor_volume(list);
++    dualsense_fx_sounds(list);
+     GUEST_CALL(g_sdk_process, c);
+     c->x[30] = lr;
+     sdk_take_sink(&g_sdkren, list);
+diff --git a/runtime/services/fs.c b/runtime/services/fs.c
+index 399ad16..a46caa6 100644
+--- a/runtime/services/fs.c
++++ b/runtime/services/fs.c
+@@ -37,6 +37,7 @@
+ #include "../settings.h"
+ #include "../shrine_sensor.h"
+ #include "../music_volume.h"
++#include "dualsense.h"
+ #include "archive.h"
+ #include "armor_look.h"
+ #include "fs_layout.h"
+@@ -2370,6 +2371,7 @@ static void rom_index(void) {
+     rstb_patch(fmeta, foff, fsz);
+     haze_patch();
+     shrine_sensor_note();
++    if (R == &images[0]) dualsense_fx_load(g_romfs_dir);
+     damaged_files_check();
+     if (R->ov_n) LOG("[fs] overlay: %d romfs files replaced\n", R->ov_n);
+     if (R->ov_meta) { R->patches[R->npatches++] = (Patch){R->ov_meta_off, R->ov_meta_size, R->ov_meta}; }
+diff --git a/runtime/settings.c b/runtime/settings.c
+index 1c671d3..6387371 100644
+--- a/runtime/settings.c
++++ b/runtime/settings.c
+@@ -40,6 +40,11 @@ Settings g_settings = {
+     .tilinkbeats_volume = 40,
+     .rumble = true,
+     .rumble_strength = RUMBLE_STRENGTH_DEFAULT,
++    .dualsense_speaker_mode = DS_SPEAKER_LAYERED,
++    .dualsense_speaker_volume = DS_SPEAKER_VOL_DEFAULT,
++    .dualsense_ambient_haptics = true,
++    .dualsense_lightbar = DS_LIGHTBAR_DYNAMIC,
++    .dualsense_player_leds = DS_PLED_CHAMPIONS,
+     .freecam_sticks = true,
+     .guide_menu_button = true,
+     .controller_unfocused = false,
+@@ -578,6 +583,28 @@ void settings_load(void) {
+         else if (!strcmp(key, "rumble")) g_settings.rumble = atoi(val) != 0;
+         else if (!strcmp(key, "dualsense_haptics")) g_settings.dualsense_haptics = atoi(val) != 0;
+         else if (!strcmp(key, "adaptive_triggers")) g_settings.adaptive_triggers = atoi(val) != 0;
++        else if (!strcmp(key, "dualsense_speaker_mode")) {
++            if (!strcmp(val, "off") || !strcmp(val, "0")) g_settings.dualsense_speaker_mode = DS_SPEAKER_OFF;
++            else if (!strcmp(val, "layered") || !strcmp(val, "1")) g_settings.dualsense_speaker_mode = DS_SPEAKER_LAYERED;
++            else if (!strcmp(val, "focused") || !strcmp(val, "2")) g_settings.dualsense_speaker_mode = DS_SPEAKER_FOCUSED;
++        }
++        else if (!strcmp(key, "dualsense_speaker_volume")) {
++            char *end;
++            long v = strtol(val, &end, 10);
++            if (end != val && !*end && v >= DS_SPEAKER_VOL_MIN && v <= DS_SPEAKER_VOL_MAX)
++                g_settings.dualsense_speaker_volume = (int)v;
++        }
++        else if (!strcmp(key, "dualsense_ambient_haptics")) g_settings.dualsense_ambient_haptics = atoi(val) != 0;
++        else if (!strcmp(key, "dualsense_lightbar")) {
++            if (!strcmp(val, "off") || !strcmp(val, "0")) g_settings.dualsense_lightbar = DS_LIGHTBAR_OFF;
++            else if (!strcmp(val, "dynamic") || !strcmp(val, "1")) g_settings.dualsense_lightbar = DS_LIGHTBAR_DYNAMIC;
++            else if (!strcmp(val, "health") || !strcmp(val, "2")) g_settings.dualsense_lightbar = DS_LIGHTBAR_HEALTH;
++        }
++        else if (!strcmp(key, "dualsense_player_leds")) {
++            if (!strcmp(val, "default") || !strcmp(val, "0")) g_settings.dualsense_player_leds = DS_PLED_DEFAULT;
++            else if (!strcmp(val, "champions") || !strcmp(val, "1")) g_settings.dualsense_player_leds = DS_PLED_CHAMPIONS;
++            else if (!strcmp(val, "stamina") || !strcmp(val, "2")) g_settings.dualsense_player_leds = DS_PLED_STAMINA;
++        }
+         else if (!strcmp(key, "rumble_strength")) g_settings.rumble_strength = atoi(val);
+         else if (!strcmp(key, "freecam_sticks")) g_settings.freecam_sticks = atoi(val) != 0;
+         else if (!strcmp(key, "guide_menu_button")) g_settings.guide_menu_button = atoi(val) != 0;
+@@ -1113,6 +1140,10 @@ void settings_load(void) {
+     g_settings.stick_cam_y = CLAMP(g_settings.stick_cam_y, STICK_CAM_MIN, STICK_CAM_MAX);
+     g_settings.menu_text_size = CLAMP(g_settings.menu_text_size, 80, 150);
+     g_settings.rumble_strength = CLAMP(g_settings.rumble_strength, RUMBLE_STRENGTH_MIN, RUMBLE_STRENGTH_MAX);
++    g_settings.dualsense_speaker_mode = CLAMP(g_settings.dualsense_speaker_mode, DS_SPEAKER_OFF, DS_SPEAKER_COUNT - 1);
++    g_settings.dualsense_speaker_volume = CLAMP(g_settings.dualsense_speaker_volume, DS_SPEAKER_VOL_MIN, DS_SPEAKER_VOL_MAX);
++    g_settings.dualsense_lightbar = CLAMP(g_settings.dualsense_lightbar, DS_LIGHTBAR_OFF, DS_LIGHTBAR_COUNT - 1);
++    g_settings.dualsense_player_leds = CLAMP(g_settings.dualsense_player_leds, DS_PLED_DEFAULT, DS_PLED_COUNT - 1);
+     g_settings.weapon_wear = CLAMP(g_settings.weapon_wear, WEAPON_WEAR_MIN, WEAPON_WEAR_MAX);
+     if (g_settings.no_weapon_wear) g_settings.weapon_wear = 0;  // (Unbreakable weapons is Weapon wear's Fairy, 0x)
+     g_settings.cryonis_blocks = CLAMP(g_settings.cryonis_blocks, 3, CRYONIS_MAX);
+@@ -1212,6 +1243,19 @@ bool settings_save_to(const char *path) {
+     fprintf(f, "rumble_strength = %d\n", g_settings.rumble_strength);
+     fprintf(f, "dualsense_haptics = %d\n", g_settings.dualsense_haptics);
+     fprintf(f, "adaptive_triggers = %d\n", g_settings.adaptive_triggers);
++    {
++        static const char *const k_spk[DS_SPEAKER_COUNT] = {"off", "layered", "focused"};
++        static const char *const k_lb[DS_LIGHTBAR_COUNT] = {"off", "dynamic", "health"};
++        static const char *const k_pl[DS_PLED_COUNT] = {"default", "champions", "stamina"};
++        int sm = g_settings.dualsense_speaker_mode;
++        int lb = g_settings.dualsense_lightbar;
++        int pl = g_settings.dualsense_player_leds;
++        fprintf(f, "dualsense_speaker_mode = %s\n", k_spk[sm >= 0 && sm < DS_SPEAKER_COUNT ? sm : DS_SPEAKER_LAYERED]);
++        fprintf(f, "dualsense_speaker_volume = %d\n", g_settings.dualsense_speaker_volume);
++        fprintf(f, "dualsense_ambient_haptics = %d\n", g_settings.dualsense_ambient_haptics ? 1 : 0);
++        fprintf(f, "dualsense_lightbar = %s\n", k_lb[lb >= 0 && lb < DS_LIGHTBAR_COUNT ? lb : DS_LIGHTBAR_DYNAMIC]);
++        fprintf(f, "dualsense_player_leds = %s\n", k_pl[pl >= 0 && pl < DS_PLED_COUNT ? pl : DS_PLED_CHAMPIONS]);
++    }
+     fprintf(f, "freecam_sticks = %d\n", g_settings.freecam_sticks);
+     fprintf(f, "guide_menu_button = %d\n", g_settings.guide_menu_button);
+     fprintf(f, "controller_unfocused = %d\n", g_settings.controller_unfocused);
+diff --git a/runtime/settings.h b/runtime/settings.h
+index 0775a01..786c6ad 100644
+--- a/runtime/settings.h
++++ b/runtime/settings.h
+@@ -104,6 +104,14 @@ enum { FORECAST_NORMAL, FORECAST_LESS, FORECAST_MORE, FORECAST_NEVER, FORECAST_A
+ enum { FORECAST_REFRESH_PENDING = 1u << 16 };
+ enum { RAIN_NORMAL, RAIN_LIGHTER, RAIN_HEAVIER, RAIN_INTENSITY_COUNT };
+ 
++// DualSense immersion options (runtime/hle/dualsense.c, dualsense_fx.c)
++enum { DS_SPEAKER_OFF = 0, DS_SPEAKER_LAYERED = 1, DS_SPEAKER_FOCUSED = 2, DS_SPEAKER_COUNT = 3 };
++#define DS_SPEAKER_VOL_MIN 10
++#define DS_SPEAKER_VOL_MAX 100
++#define DS_SPEAKER_VOL_DEFAULT 50
++enum { DS_LIGHTBAR_OFF = 0, DS_LIGHTBAR_DYNAMIC = 1, DS_LIGHTBAR_HEALTH = 2, DS_LIGHTBAR_COUNT = 3 };
++enum { DS_PLED_DEFAULT = 0, DS_PLED_CHAMPIONS = 1, DS_PLED_STAMINA = 2, DS_PLED_COUNT = 3 };
++
+ // Video > Stars (maxwell/translate.c maxwell_stars): the game's own, then brighter and bigger
+ enum { STARS_ORIGINAL, STARS_BRIGHT, STARS_BRIGHTER, STARS_BRIGHTEST, STARS_COUNT };
+ 
+@@ -168,8 +176,13 @@ typedef struct {
+     int vsync;           // VSYNC_*
+     bool rumble;         // controller vibration
+     int rumble_strength; // vibration intensity percent: 10..100 (default 100)
+-    bool dualsense_haptics;  // the game's HD rumble on a wired DualSense's own actuators (hle/dualsense_haptics.c)
+-    bool adaptive_triggers;  // a DualSense's trigger gets heavier while it draws the bow (hle/vibration.c)
++    bool dualsense_haptics;  // DualSense HD haptics on USB 4-ch actuators or Bluetooth 0x32 (hle/dualsense.c)
++    bool adaptive_triggers;  // DualSense adaptive triggers R2/L2 (hle/dualsense.c)
++    int dualsense_speaker_mode;     // DS_SPEAKER_*: 0=off, 1=layered, 2=focused (default 1)
++    int dualsense_speaker_volume;   // 10..100 (default 50)
++    bool dualsense_ambient_haptics; // sound-driven DualSense FX (rain, footsteps, bow, world; default true)
++    int dualsense_lightbar;         // DS_LIGHTBAR_*: 0=off, 1=dynamic, 2=health (default 1)
++    int dualsense_player_leds;      // DS_PLED_*: 0=default, 1=champions, 2=stamina (default 1)
+     bool freecam_sticks; // both stick clicks together turn the free camera on and off (hle/input.c)
+     bool guide_menu_button; // controller's Guide / Home button opens the Savage Wind menu (ui/menu.mm)
+     bool controller_unfocused; // Controls: the controller keeps working with the window in the background (hle/input.c)
+@@ -461,6 +474,7 @@ const char *settings_file(void);  // savagewind.ini, or SAVAGEWIND_SETTINGS
+ #define WEAPON_WEAR_MIN 0    // (Accessibility > Weapon wear, percent: 0 = never wear out, as no_weapon_wear)
+ #define WEAPON_WEAR_MAX 300
+ #define WEATHER_COUNT 12  // (weather: 0 the game's, 1 no rain, 2 no thunderstorms, 3 + the game's weather type, held)
++int weather_current(void);  // 0..8 in play; -1 until the world is ready
+ extern const char *const g_weather_keys[WEATHER_COUNT];  // (the ini and `weather` names: game, no_rain, ..., sun_shower)
+ #define CRYONIS_CHOICES {3, 5, 10, 20}  // (blocks at once; 3: the game's own)
+ #define CRYONIS_MAX 20
+diff --git a/runtime/ui/game_options.mm b/runtime/ui/game_options.mm
+index 6b9a40b..e7a8842 100644
+--- a/runtime/ui/game_options.mm
++++ b/runtime/ui/game_options.mm
+@@ -1625,6 +1625,30 @@ void build_items(void) {
+                        [](const Item &, int x) {
+                            g_settings.sfx_volume = x * 10;
+                        }, 10));
++    static const char *const k_ds_spk[DS_SPEAKER_COUNT] = {"Off", "Layered", "Focused"};
++    auto add_ds_speaker_rows = [&](int page) {
++        v.push_back(choice(page, "DualSense speaker",
++                           "USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).",
++                           [](const Item &) { return (int)DS_SPEAKER_COUNT; }, [](const Item &, int x) { return tr(k_ds_spk[x]); },
++                           [](const Item &) { return g_settings.dualsense_speaker_mode; },
++                           [](const Item &, int x) { g_settings.dualsense_speaker_mode = x; }, DS_SPEAKER_LAYERED));
++        Item it_ds_spk_vol = choice(page, "DualSense speaker volume",
++                                    "Hardware volume of the DualSense built-in speaker (USB only).",
++                                    [](const Item &) { return 10; },
++                                    [](const Item &, int x) {
++                                        static std::string str;
++                                        str = pct((x + 1) * 10);
++                                        return str.c_str();
++                                    },
++                                    [](const Item &) {
++                                        int i = (g_settings.dualsense_speaker_volume - 5) / 10;
++                                        return i < 0 ? 0 : i > 9 ? 9 : i;
++                                    },
++                                    [](const Item &, int x) { g_settings.dualsense_speaker_volume = (x + 1) * 10; }, 4);
++        it_ds_spk_vol.value_off = [](const Item &, int) { return g_settings.dualsense_speaker_mode == DS_SPEAKER_OFF; };
++        v.push_back(it_ds_spk_vol);
++    };
++    add_ds_speaker_rows(P_AUDIO);
+     v.push_back(choice(P_AUDIO, "Audio output", "Stereo, 5.1 surround speakers, or 3D spatial sound for headphones. Surround 5.1 is untested on real 5.1 speakers.",
+                        [](const Item &) { return (int)AUDIO_OUT_COUNT; },
+                        [](const Item &, int x) {
+@@ -1668,6 +1692,23 @@ void build_items(void) {
+                        "On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.",
+                        [](const Item &) { return (int)g_settings.dualsense_haptics; },
+                        [](const Item &, int x) { g_settings.dualsense_haptics = x; }, 0));
++    v.push_back(toggle(P_CONTROLS, "DualSense ambient haptics",
++                       "Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.",
++                       [](const Item &) { return (int)g_settings.dualsense_ambient_haptics; },
++                       [](const Item &, int x) { g_settings.dualsense_ambient_haptics = x; }, 1));
++    add_ds_speaker_rows(P_CONTROLS);
++    static const char *const k_ds_lb[DS_LIGHTBAR_COUNT] = {"Off", "Dynamic", "Health"};
++    v.push_back(choice(P_CONTROLS, "DualSense light bar",
++                       "Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.",
++                       [](const Item &) { return (int)DS_LIGHTBAR_COUNT; }, [](const Item &, int x) { return tr(k_ds_lb[x]); },
++                       [](const Item &) { return g_settings.dualsense_lightbar; },
++                       [](const Item &, int x) { g_settings.dualsense_lightbar = x; }, DS_LIGHTBAR_DYNAMIC));
++    static const char *const k_ds_pl[DS_PLED_COUNT] = {"Default", "Champions", "Stamina"};
++    v.push_back(choice(P_CONTROLS, "DualSense player LEDs",
++                       "White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.",
++                       [](const Item &) { return (int)DS_PLED_COUNT; }, [](const Item &, int x) { return tr(k_ds_pl[x]); },
++                       [](const Item &) { return g_settings.dualsense_player_leds; },
++                       [](const Item &, int x) { g_settings.dualsense_player_leds = x; }, DS_PLED_CHAMPIONS));
+     v.push_back(toggle(P_CONTROLS, "Free camera with both sticks",
+                        "Clicking both sticks together turns the free camera on and off. Home on the keyboard always does. "
+                        "While it's on: F8 or d-pad up changes the filter, [ and ] or d-pad left and right the hour, F7 or "
+diff --git a/runtime/ui/i18n/de.inc b/runtime/ui/i18n/de.inc
+index f89fb2b..c514e3a 100644
+--- a/runtime/ui/i18n/de.inc
++++ b/runtime/ui/i18n/de.inc
+@@ -2160,6 +2160,21 @@ T("Memory", "Erinnerung")
+ T("Memories", "Erinnerungen")
+ T("DualSense haptics", "DualSense-Haptik")
+ T("On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.", "Bei einem DualSense am USB-Kabel nutzt die Vibration die feine Haptik des Controllers mit den Frequenzen des Spiels. Ohne Kabel bleibt die normale Vibration. Steam Input muss für das Spiel aus sein.")
++T("DualSense ambient haptics", "DualSense-Umgebungshaptik")
++T("Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.", "Zusätzliche Vibration für Boden, Regen, Schnee, Donner, Kampf und Module. Licht und Ton sind unabhängig.")
++T("DualSense speaker", "DualSense-Lautsprecher")
++T("USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).", "USB: Schritte, Wetter, Bogen, Paraden und Shiekah-Signale. Nur doppelte Hinweise am Hauptausgang: Geschichtet -6 dB, fokussiert -12 dB (Sensor -18 dB).")
++T("Layered", "Geschichtet")
++T("Focused", "Fokussiert")
++T("DualSense speaker volume", "DualSense-Lautsprecherlautstärke")
++T("Hardware volume of the DualSense built-in speaker (USB only).", "Lautstärke des eingebauten DualSense-Lautsprechers (nur USB).")
++T("DualSense light bar", "DualSense-Leuchtleiste")
++T("Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.", "Dynamisch: Schaden, Paraden, Shiekah-Sensor, Blutmond, Wetter und Module. Gesundheit: Links verbleibende Herzen.")
++T("Health", "Gesundheit")
++T("DualSense player LEDs", "DualSense-Spieler-LEDs")
++T("White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.", "Weiße LEDs: Mitte zu Beginn an; +1 pro freigeschaltetem Recken (Wind, Feuer, Blitz, Wasser), langsames Atmen beim Aufladen. Zeitlupe: Welle von der Mitte.")
++T("Champions", "Recken")
++T("Stamina", "Ausdauer")
+ T("Enemy outlines", "Umrisse von Gegnern")
+ T("Item outlines", "Umrisse von Gegenständen")
+ T("Outline thickness", "Umrissstärke")
+diff --git a/runtime/ui/i18n/es.inc b/runtime/ui/i18n/es.inc
+index 6632e87..9a77806 100644
+--- a/runtime/ui/i18n/es.inc
++++ b/runtime/ui/i18n/es.inc
+@@ -2159,6 +2159,21 @@ T("Memory", "Recuerdo")
+ T("Memories", "Recuerdos")
+ T("DualSense haptics", "Hápticos del DualSense")
+ T("On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.", "En un DualSense con cable USB, la vibración usa los hápticos finos del mando con las frecuencias del propio juego. Sin cable sigue la vibración normal. Con Steam Input desactivado para el juego.")
++T("DualSense ambient haptics", "Hápticos ambientales del DualSense")
++T("Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.", "Vibración adicional para superficies, lluvia, nieve, truenos, combate y módulos. El sonido y las luces son independientes.")
++T("DualSense speaker", "Altavoz del DualSense")
++T("USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).", "USB: pasos, clima, arco, paradas y avisos sheikah. Solo se atenúan los avisos duplicados en la salida principal: superpuesto -6 dB, enfocado -12 dB (sensor -18 dB).")
++T("Layered", "Superpuesto")
++T("Focused", "Enfocado")
++T("DualSense speaker volume", "Volumen del altavoz del DualSense")
++T("Hardware volume of the DualSense built-in speaker (USB only).", "Volumen del altavoz integrado del DualSense (solo USB).")
++T("DualSense light bar", "Barra de luz del DualSense")
++T("Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.", "Dinámico: daño, paradas, sensor sheikah, luna carmesí, clima y módulos. Salud: corazones restantes de Link.")
++T("Health", "Salud")
++T("DualSense player LEDs", "Indicadores de jugador del DualSense")
++T("White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.", "Luces blancas: centro encendido al inicio; +1 por cada elegido desbloqueado (viento, fuego, rayo, agua), parpadeo suave al recargar. Cámara lenta: onda central.")
++T("Champions", "Elegidos")
++T("Stamina", "Resistencia")
+ T("Enemy outlines", "Contorno de enemigos")
+ T("Item outlines", "Contorno de objetos")
+ T("Outline thickness", "Grosor del contorno")
+diff --git a/runtime/ui/i18n/fr.inc b/runtime/ui/i18n/fr.inc
+index 6617ce1..f62c659 100644
+--- a/runtime/ui/i18n/fr.inc
++++ b/runtime/ui/i18n/fr.inc
+@@ -2160,6 +2160,21 @@ T("Memory", "Souvenir")
+ T("Memories", "Souvenirs")
+ T("DualSense haptics", "Retour haptique DualSense")
+ T("On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.", "Avec une DualSense branchée en USB, la vibration utilise le retour haptique fin de la manette avec les fréquences du jeu. Sans câble, la vibration normale reste. Avec Steam Input désactivé pour le jeu.")
++T("DualSense ambient haptics", "Vibrations ambiantes DualSense")
++T("Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.", "Vibrations du terrain, de la pluie, de la neige, du tonnerre, des combats et des modules. Son et éclairage indépendants.")
++T("DualSense speaker", "Haut-parleur DualSense")
++T("USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).", "USB : pas, météo, arc, parades et alertes sheikahs. Seules les alertes communes sont atténuées sur la sortie principale : superposé -6 dB, ciblé -12 dB (détecteur -18 dB).")
++T("Layered", "Superposé")
++T("Focused", "Ciblé")
++T("DualSense speaker volume", "Volume du haut-parleur DualSense")
++T("Hardware volume of the DualSense built-in speaker (USB only).", "Volume du haut-parleur intégré de la DualSense (USB uniquement).")
++T("DualSense light bar", "Barre lumineuse DualSense")
++T("Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.", "Dynamique : dégâts, parades, détecteur sheikah, lune de sang, météo et modules. Santé : cœurs restants de Link.")
++T("Health", "Santé")
++T("DualSense player LEDs", "Voyants de joueur DualSense")
++T("White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.", "Voyants blancs : centre allumé au départ ; +1 par Prodige débloqué (vent, feu, foudre, eau), respiration lente en recharge. Ralenti : onde centrale.")
++T("Champions", "Prodiges")
++T("Stamina", "Endurance")
+ T("Enemy outlines", "Contour des ennemis")
+ T("Item outlines", "Contour des objets")
+ T("Outline thickness", "Épaisseur du contour")
+diff --git a/runtime/ui/i18n/he.inc b/runtime/ui/i18n/he.inc
+index 6f190cf..1c518fb 100644
+--- a/runtime/ui/i18n/he.inc
++++ b/runtime/ui/i18n/he.inc
+@@ -2159,6 +2159,21 @@ T("Memory", "זיכרון")
+ T("Memories", "זיכרונות")
+ T("DualSense haptics", "משוב הפטי של DualSense")
+ T("On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.", "ב-DualSense המחובר בכבל USB, הרטט משתמש במשוב ההפטי העדין של הבקר עם התדרים של המשחק עצמו. בלי כבל נשאר הרטט הרגיל. כש-Steam Input כבוי עבור המשחק.")
++T("DualSense ambient haptics", "רטט סביבתי ב-DualSense")
++T("Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.", "רטט נוסף לפי הקרקע, גשם, שלג, רעם, קרב ורונות. הרמקול והאורות נפרדים.")
++T("DualSense speaker", "רמקול DualSense")
++T("USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).", "USB: צעדים, מזג אוויר, קשת, הדיפות והתראות שיקה. רק התראות כפולות מונמכות בפלט הראשי: שכבות ‎-6 dB, מיקוד ‎-12 dB (חיישן ‎-18 dB).")
++T("Layered", "משולב")
++T("Focused", "ממוקד")
++T("DualSense speaker volume", "עוצמת רמקול DualSense")
++T("Hardware volume of the DualSense built-in speaker (USB only).", "עוצמת הרמקול המובנה של DualSense (רק בחיבור USB).")
++T("DualSense light bar", "פס האור של DualSense")
++T("Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.", "דינמי: נזק, הדיפות, חיישן שיקה, ירח דם, מזג אוויר ורונות. בריאות: הלבבות שנותרו ללינק.")
++T("Health", "בריאות")
++T("DualSense player LEDs", "נוריות שחקן ב-DualSense")
++T("White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.", "נוריות לבנות: האמצע דולק בהתחלה; +1 לכל אלוף שנפתח (רוח, אש, ברק, מים), נשימה איטית בטעינה. הילוך איטי: גל מהמרכז.")
++T("Champions", "אלופים")
++T("Stamina", "סיבולת")
+ T("Enemy outlines", "קו מתאר לאויבים")
+ T("Item outlines", "קו מתאר לפריטים")
+ T("Outline thickness", "עובי קו המתאר")
+diff --git a/runtime/ui/i18n/it.inc b/runtime/ui/i18n/it.inc
+index 033f02d..c59dc77 100644
+--- a/runtime/ui/i18n/it.inc
++++ b/runtime/ui/i18n/it.inc
+@@ -2160,6 +2160,21 @@ T("Memory", "Ricordo")
+ T("Memories", "Ricordi")
+ T("DualSense haptics", "Feedback aptico DualSense")
+ T("On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.", "Con un DualSense collegato via USB, la vibrazione usa il feedback aptico fine del controller con le frequenze del gioco. Senza cavo resta la vibrazione normale. Con Steam Input disattivato per il gioco.")
++T("DualSense ambient haptics", "Feedback ambientale DualSense")
++T("Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.", "Vibrazioni per terreno, pioggia, neve, tuoni, combattimenti e strumenti. Altoparlante e luci sono indipendenti.")
++T("DualSense speaker", "Altoparlante DualSense")
++T("USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).", "USB: passi, meteo, arco, parate e avvisi Sheikah. Solo gli avvisi duplicati sono attenuati sull'uscita principale: sovrapposti -6 dB, in primo piano -12 dB (sensore -18 dB).")
++T("Layered", "Stratificato")
++T("Focused", "Focalizzato")
++T("DualSense speaker volume", "Volume altoparlante DualSense")
++T("Hardware volume of the DualSense built-in speaker (USB only).", "Volume dell'altoparlante integrato del DualSense (solo USB).")
++T("DualSense light bar", "Barra luminosa DualSense")
++T("Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.", "Dinamica: danni, parate, sensore Sheikah, luna rossa, meteo e strumenti. Salute: cuori rimasti a Link.")
++T("Health", "Salute")
++T("DualSense player LEDs", "LED giocatore DualSense")
++T("White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.", "LED bianchi: centro acceso all’inizio; +1 per campione sbloccato (vento, fuoco, fulmine, acqua), respiro lento in ricarica. Rallentatore: onda dal centro.")
++T("Champions", "Campioni")
++T("Stamina", "Vigore")
+ T("Enemy outlines", "Contorni dei nemici")
+ T("Item outlines", "Contorni degli oggetti")
+ T("Outline thickness", "Spessore del contorno")
+diff --git a/runtime/ui/i18n/ja.inc b/runtime/ui/i18n/ja.inc
+index 7f704b9..36fe8f2 100644
+--- a/runtime/ui/i18n/ja.inc
++++ b/runtime/ui/i18n/ja.inc
+@@ -2160,6 +2160,21 @@ T("Memory", "記憶")
+ T("Memories", "記憶")
+ T("DualSense haptics", "DualSenseのハプティック")
+ T("On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.", "USBケーブルでつないだDualSenseで、ゲーム本来の周波数のままコントローラーの繊細な振動を使います。ケーブルなしでは通常の振動です。ゲームのSteam Inputはオフにしてください。")
++T("DualSense ambient haptics", "DualSenseの環境振動")
++T("Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.", "足元の地形、雨、雪、雷、戦闘やアイテムに応じて振動します。音とライトは個別に設定できます。")
++T("DualSense speaker", "DualSenseスピーカー")
++T("USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).", "USB接続で足音、天候、弓、ガードジャスト、シーカーの通知音を再生。重複する通知だけメイン出力を下げます。重ねて再生は -6 dB、集中は -12 dB（センサーは -18 dB）。")
++T("Layered", "レイヤー")
++T("Focused", "フォーカス")
++T("DualSense speaker volume", "DualSenseスピーカー音量")
++T("Hardware volume of the DualSense built-in speaker (USB only).", "DualSense内蔵スピーカーの音量（USB接続時のみ）。")
++T("DualSense light bar", "DualSenseライトバー")
++T("Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.", "ダイナミック：被ダメージ、ガードジャスト、シーカーセンサー、赤い月、天候、アイテムに反応。体力：リンクの残りハートを表示。")
++T("Health", "体力")
++T("DualSense player LEDs", "DualSenseプレイヤーランプ")
++T("White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.", "白いランプは開始時に中央1個が点灯し、英傑の力を解放するたびに1個増えます（風・炎・雷・水）。回復中はゆっくり点滅。スロー時は中央から波状に光ります。")
++T("Champions", "英傑の力")
++T("Stamina", "がんばり")
+ T("Enemy outlines", "敵の輪郭線")
+ T("Item outlines", "アイテムの輪郭線")
+ T("Outline thickness", "輪郭線の太さ")
+diff --git a/runtime/ui/i18n/ko.inc b/runtime/ui/i18n/ko.inc
+index 08c0964..254b393 100644
+--- a/runtime/ui/i18n/ko.inc
++++ b/runtime/ui/i18n/ko.inc
+@@ -2160,6 +2160,21 @@ T("Memory", "기억")
+ T("Memories", "기억")
+ T("DualSense haptics", "DualSense 햅틱")
+ T("On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.", "USB 케이블로 연결한 DualSense에서 게임 고유의 주파수로 컨트롤러의 섬세한 햅틱을 사용합니다. 케이블이 없으면 일반 진동을 사용합니다. 게임의 Steam Input을 꺼야 합니다.")
++T("DualSense ambient haptics", "DualSense 환경 진동")
++T("Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.", "지형, 비, 눈, 천둥, 전투와 룬에 따른 추가 진동입니다. 소리와 조명은 별도로 설정합니다.")
++T("DualSense speaker", "DualSense 스피커")
++T("USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).", "USB: 발소리, 날씨, 활, 가드 저스트와 시커 알림. 주 스피커에서 중복 알림만 줄입니다. 혼합 -6 dB, 집중 -12 dB(센서 -18 dB).")
++T("Layered", "레이어드")
++T("Focused", "집중")
++T("DualSense speaker volume", "DualSense 스피커 볼륨")
++T("Hardware volume of the DualSense built-in speaker (USB only).", "DualSense 내장 스피커 음량(USB 전용).")
++T("DualSense light bar", "DualSense 라이트 바")
++T("Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.", "동적: 피해, 가드 저스트, 시커 센서, 붉은 달, 날씨와 룬에 반응합니다. 체력: 링크의 남은 하트를 표시합니다.")
++T("Health", "체력")
++T("DualSense player LEDs", "DualSense 플레이어 표시등")
++T("White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.", "흰색 표시등: 시작 시 중앙 1개 점등, 영걸의 힘 해금마다 1개 추가(바람, 불, 번개, 물), 재충전 중 천천히 숨쉬듯 점멸. 슬로 모션: 중앙 파동.")
++T("Champions", "영걸의 힘")
++T("Stamina", "스태미나")
+ T("Enemy outlines", "적 윤곽선")
+ T("Item outlines", "아이템 윤곽선")
+ T("Outline thickness", "윤곽선 두께")
+diff --git a/runtime/ui/i18n/nl.inc b/runtime/ui/i18n/nl.inc
+index 2ffe0f1..14d68f0 100644
+--- a/runtime/ui/i18n/nl.inc
++++ b/runtime/ui/i18n/nl.inc
+@@ -2160,6 +2160,21 @@ T("Memory", "Herinnering")
+ T("Memories", "Herinneringen")
+ T("DualSense haptics", "DualSense-haptiek")
+ T("On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.", "Op een DualSense met USB-kabel gebruikt de trilling de fijne haptiek van de controller met de frequenties van het spel zelf. Zonder kabel blijft het de gewone trilling. Met Steam Input uit voor het spel.")
++T("DualSense ambient haptics", "DualSense-omgevingsfeedback")
++T("Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.", "Extra trillingen voor terrein, regen, sneeuw, onweer, gevechten en runen. Geluid en licht werken apart.")
++T("DualSense speaker", "DualSense-luidspreker")
++T("USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).", "USB: stappen, weer, boog, afweren en Sheikah-signalen. Alleen dubbele meldingen worden zachter op de hoofduitgang: gelaagd -6 dB, gericht -12 dB (sensor -18 dB).")
++T("Layered", "Gelaagd")
++T("Focused", "Gefocust")
++T("DualSense speaker volume", "DualSense-luidsprekervolume")
++T("Hardware volume of the DualSense built-in speaker (USB only).", "Volume van de ingebouwde DualSense-luidspreker (alleen USB).")
++T("DualSense light bar", "DualSense-lichtbalk")
++T("Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.", "Dynamisch: schade, afweren, Sheikah-sensor, bloedmaan, weer en runen. Gezondheid: Links resterende hartjes.")
++T("Health", "Gezondheid")
++T("DualSense player LEDs", "DualSense-spelerlampjes")
++T("White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.", "Witte lampjes: midden aan bij start; +1 per vrijgespeelde Uitverkorene (wind, vuur, bliksem, water), langzaam pulserend bij opladen. Vertraging: centrale golf.")
++T("Champions", "Uitverkorenen")
++T("Stamina", "Energie")
+ T("Enemy outlines", "Omtrek van vijanden")
+ T("Item outlines", "Omtrek van voorwerpen")
+ T("Outline thickness", "Dikte van de omtrek")
+diff --git a/runtime/ui/i18n/pt.inc b/runtime/ui/i18n/pt.inc
+index 036069d..9579401 100644
+--- a/runtime/ui/i18n/pt.inc
++++ b/runtime/ui/i18n/pt.inc
+@@ -2160,6 +2160,21 @@ T("Memory", "Lembrança")
+ T("Memories", "Lembranças")
+ T("DualSense haptics", "Resposta tátil do DualSense")
+ T("On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.", "Em um DualSense com cabo USB, a vibração usa a resposta tátil fina do controle com as frequências do próprio jogo. Sem cabo, continua a vibração normal. Com o Steam Input desligado para o jogo.")
++T("DualSense ambient haptics", "Resposta tátil ambiental do DualSense")
++T("Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.", "Vibrações para o terreno, chuva, neve, trovões, combate e runas. Som e luzes são independentes.")
++T("DualSense speaker", "Alto-falante do DualSense")
++T("USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).", "USB: passos, clima, arco, defesas e alertas Sheikah. Apenas os alertas duplicados são reduzidos na saída principal: em camadas -6 dB, em foco -12 dB (sensor -18 dB).")
++T("Layered", "Em camadas")
++T("Focused", "Focado")
++T("DualSense speaker volume", "Volume do alto-falante do DualSense")
++T("Hardware volume of the DualSense built-in speaker (USB only).", "Volume do alto-falante embutido no DualSense (somente USB).")
++T("DualSense light bar", "Barra de luz do DualSense")
++T("Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.", "Dinâmica: dano, defesas, sensor Sheikah, lua de sangue, clima e runas. Vida: corações restantes de Link.")
++T("Health", "Vida")
++T("DualSense player LEDs", "LEDs de jogador do DualSense")
++T("White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.", "LEDs brancos: centro aceso no início; +1 por campeão desbloqueado (vento, fogo, raio, água), pulsando devagar na recarga. Câmera lenta: onda central.")
++T("Champions", "Campeões")
++T("Stamina", "Vigor")
+ T("Enemy outlines", "Contorno dos inimigos")
+ T("Item outlines", "Contorno dos itens")
+ T("Outline thickness", "Espessura do contorno")
+diff --git a/runtime/ui/i18n/ru.inc b/runtime/ui/i18n/ru.inc
+index 5aa9bf6..c2a109e 100644
+--- a/runtime/ui/i18n/ru.inc
++++ b/runtime/ui/i18n/ru.inc
+@@ -2164,6 +2164,21 @@ T("Memory", "Воспоминание")
+ T("Memories", "Воспоминания")
+ T("DualSense haptics", "Тактильная отдача DualSense")
+ T("On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.", "На DualSense, подключённом по USB, вибрация использует точную отдачу контроллера с частотами самой игры. Без кабеля остаётся обычная вибрация. Steam Input для игры должен быть выключен.")
++T("DualSense ambient haptics", "Вибрация окружения DualSense")
++T("Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.", "Вибрация при ходьбе по разным поверхностям, дожде, снеге, громе, в бою и при использовании рун. Звук и подсветка настраиваются отдельно.")
++T("DualSense speaker", "Динамик DualSense")
++T("USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).", "USB: шаги, погода, лук, парирования и сигналы шиика. На основном выходе тише только дублируемые сигналы: смешанный режим -6 дБ, фокус -12 дБ (сенсор -18 дБ).")
++T("Layered", "Наложение")
++T("Focused", "Фокус")
++T("DualSense speaker volume", "Громкость динамика DualSense")
++T("Hardware volume of the DualSense built-in speaker (USB only).", "Громкость встроенного динамика DualSense (только USB).")
++T("DualSense light bar", "Световая панель DualSense")
++T("Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.", "Динамика: урон, парирования, сенсор шиика, кровавая луна, погода и руны. Здоровье: оставшиеся сердца Линка.")
++T("Health", "Здоровье")
++T("DualSense player LEDs", "Индикаторы игрока DualSense")
++T("White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.", "Белые индикаторы: в начале горит центр; +1 за каждый дар Воителя (ветер, огонь, молния, вода), плавное дыхание при перезарядке. Замедление: волна из центра.")
++T("Champions", "Воители")
++T("Stamina", "Выносливость")
+ T("Enemy outlines", "Контуры врагов")
+ T("Item outlines", "Контуры предметов")
+ T("Outline thickness", "Толщина контура")
+diff --git a/runtime/ui/i18n/th.inc b/runtime/ui/i18n/th.inc
+index 04323af..72ed0c1 100644
+--- a/runtime/ui/i18n/th.inc
++++ b/runtime/ui/i18n/th.inc
+@@ -2160,6 +2160,21 @@ T("Memory", "ความทรงจำ")
+ T("Memories", "ความทรงจำ")
+ T("DualSense haptics", "ระบบสัมผัส DualSense")
+ T("On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.", "เมื่อต่อ DualSense ด้วยสาย USB การสั่นจะใช้ระบบสัมผัสละเอียดของคอนโทรลเลอร์ตามความถี่ของเกมเอง หากไม่ต่อสายจะเป็นการสั่นแบบปกติ ต้องปิด Steam Input สำหรับเกมนี้")
++T("DualSense ambient haptics", "การสั่นตามสภาพแวดล้อมของ DualSense")
++T("Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.", "เพิ่มการสั่นตามพื้นผิว ฝน หิมะ ฟ้าร้อง การต่อสู้และรูน ปรับเสียงและแสงแยกกันได้")
++T("DualSense speaker", "ลำโพง DualSense")
++T("USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).", "USB: เสียงฝีเท้า อากาศ ธนู ปัดป้อง และการเตือนชีคาห์ ลดเฉพาะเสียงเตือนที่ซ้ำบนลำโพงหลัก: แบบซ้อน -6 dB แบบเน้น -12 dB (เซนเซอร์ -18 dB)")
++T("Layered", "แบบซ้อนเสียง")
++T("Focused", "แบบเน้นเสียง")
++T("DualSense speaker volume", "ระดับเสียงลำโพง DualSense")
++T("Hardware volume of the DualSense built-in speaker (USB only).", "ระดับเสียงลำโพงในตัว DualSense (USB เท่านั้น)")
++T("DualSense light bar", "แถบไฟ DualSense")
++T("Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.", "ไดนามิก: ความเสียหาย ปัดป้อง เซนเซอร์ชีคาห์ จันทร์สีเลือด อากาศและรูน พลังชีวิต: หัวใจที่เหลือของลิงก์")
++T("Health", "พลังชีวิต")
++T("DualSense player LEDs", "ไฟผู้เล่น DualSense")
++T("White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.", "ไฟสีขาว: เริ่มต้นติดตรงกลาง 1 ดวง และเพิ่มทีละ 1 ดวงตามแชมเปี้ยนที่ปลดล็อก (ลม ไฟ สายฟ้า น้ำ) กะพริบช้าๆ ระหว่างคูลดาวน์ เวลาช้าลง: คลื่นจากตรงกลาง")
++T("Champions", "แชมเปี้ยน")
++T("Stamina", "พลังงาน")
+ T("Enemy outlines", "เส้นขอบศัตรู")
+ T("Item outlines", "เส้นขอบไอเทม")
+ T("Outline thickness", "ความหนาของเส้นขอบ")
+diff --git a/runtime/ui/i18n/tr.inc b/runtime/ui/i18n/tr.inc
+index 417ea58..a29eb88 100644
+--- a/runtime/ui/i18n/tr.inc
++++ b/runtime/ui/i18n/tr.inc
+@@ -2155,6 +2155,21 @@ T("Memory", "Anı")
+ T("Memories", "Anılar")
+ T("DualSense haptics", "DualSense dokunsal geri bildirimi")
+ T("On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.", "USB kablosuyla bağlı bir DualSense'te titreşim, oyunun kendi frekanslarıyla kolun hassas dokunsal geri bildirimini kullanır. Kablosuz bağlantıda normal titreşim kalır. Oyun için Steam Input kapalı olmalıdır.")
++T("DualSense ambient haptics", "DualSense ortam titreşimi")
++T("Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.", "Zemin, yağmur, kar, gök gürültüsü, savaş ve rünler için ek titreşim. Hoparlör ve ışıklar bağımsızdır.")
++T("DualSense speaker", "DualSense hoparlörü")
++T("USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).", "USB: adımlar, hava, yay, savuşturma ve Sheikah uyarıları. Ana çıkışta yalnızca yinelenen uyarılar kısılır: katmanlı -6 dB, odaklı -12 dB (sensör -18 dB).")
++T("Layered", "Katmanlı")
++T("Focused", "Odaklı")
++T("DualSense speaker volume", "DualSense hoparlör sesi")
++T("Hardware volume of the DualSense built-in speaker (USB only).", "DualSense dahili hoparlörünün ses düzeyi (yalnızca USB).")
++T("DualSense light bar", "DualSense ışık çubuğu")
++T("Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.", "Dinamik: hasar, savuşturma, Sheikah sensörü, kanlı ay, hava ve rünlere tepki verir. Sağlık: Link'in kalan kalplerini gösterir.")
++T("Health", "Sağlık")
++T("DualSense player LEDs", "DualSense oyuncu ışıkları")
++T("White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.", "Beyaz ışıklar: başlangıçta orta yanar; açılan her Şampiyon için +1 (rüzgâr, ateş, yıldırım, su), dolarken yavaşça nefes alır. Ağır çekim: merkez dalgası.")
++T("Champions", "Şampiyonlar")
++T("Stamina", "Dayanıklılık")
+ T("Enemy outlines", "Düşman dış çizgileri")
+ T("Item outlines", "Eşya dış çizgileri")
+ T("Outline thickness", "Dış çizgi kalınlığı")
+diff --git a/runtime/ui/i18n/zh-Hans.inc b/runtime/ui/i18n/zh-Hans.inc
+index efdb0de..a3c1e8b 100644
+--- a/runtime/ui/i18n/zh-Hans.inc
++++ b/runtime/ui/i18n/zh-Hans.inc
+@@ -2160,6 +2160,21 @@ T("Memory", "记忆")
+ T("Memories", "记忆")
+ T("DualSense haptics", "DualSense 触觉反馈")
+ T("On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.", "使用 USB 线连接 DualSense 时，震动会以游戏自身的频率使用手柄的细腻触觉反馈。不接线时仍为普通震动。需为游戏关闭 Steam 输入。")
++T("DualSense ambient haptics", "DualSense 环境触觉效果")
++T("Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.", "为双手增加地面、雨雪、雷鸣、战斗和希卡之石的震感。扬声器和灯光独立控制。")
++T("DualSense speaker", "DualSense 手柄扬声器")
++T("USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).", "USB 手柄播放脚步、天气、弓弦、盾反和希卡提示。主音响只降低重复的提示音：分层混音 -6 dB，手柄聚焦 -12 dB（感应器 -18 dB）。")
++T("Layered", "分层混音")
++T("Focused", "手柄聚焦")
++T("DualSense speaker volume", "DualSense 扬声器音量")
++T("Hardware volume of the DualSense built-in speaker (USB only).", "DualSense 手柄内置扬声器的硬件音量（仅 USB 连接有效）。")
++T("DualSense light bar", "DualSense 光条")
++T("Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.", "动态：随受伤、盾反、希卡感应器、血月、天气与能力变化；生命值：按林克剩余心心变色。")
++T("Health", "生命值")
++T("DualSense player LEDs", "DualSense 玩家指示灯")
++T("White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.", "白灯开局默认亮中心 1 颗；每解锁 1 个英杰多亮 1 颗（风、火、雷、水），冷却时慢慢呼吸闪烁。林克时间从中心向外扩散。")
++T("Champions", "四英杰能力")
++T("Stamina", "精力条")
+ T("Enemy outlines", "敌人轮廓线")
+ T("Item outlines", "物品轮廓线")
+ T("Outline thickness", "轮廓线粗细")
+diff --git a/runtime/ui/i18n/zh-Hant.inc b/runtime/ui/i18n/zh-Hant.inc
+index b265737..d3f7369 100644
+--- a/runtime/ui/i18n/zh-Hant.inc
++++ b/runtime/ui/i18n/zh-Hant.inc
+@@ -2160,6 +2160,21 @@ T("Memory", "記憶")
+ T("Memories", "記憶")
+ T("DualSense haptics", "DualSense 觸覺回饋")
+ T("On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.", "使用 USB 線連接 DualSense 時，震動會以遊戲自身的頻率使用控制器的細膩觸覺回饋。未接線時仍為一般震動。需為遊戲關閉 Steam 輸入。")
++T("DualSense ambient haptics", "DualSense 環境觸覺回饋")
++T("Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.", "依地面、雨雪、雷鳴、戰鬥與希卡之石能力提供額外震動。揚聲器與燈光可獨立控制。")
++T("DualSense speaker", "DualSense 揚聲器")
++T("USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).", "USB 手把播放腳步、天氣、弓弦、盾反與希卡提示音。主喇叭僅降低重複提示音：分層混音 -6 dB，手把聚焦 -12 dB（感應器 -18 dB）。")
++T("Layered", "疊加")
++T("Focused", "聚焦")
++T("DualSense speaker volume", "DualSense 揚聲器音量")
++T("Hardware volume of the DualSense built-in speaker (USB only).", "DualSense 內建揚聲器音量（僅 USB）。")
++T("DualSense light bar", "DualSense 光條")
++T("Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.", "動態：隨受傷、盾反、希卡感應器、血月、天氣與能力變色。生命值：顯示林克剩餘的心心。")
++T("Health", "生命值")
++T("DualSense player LEDs", "DualSense 玩家指示燈")
++T("White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.", "白燈開局預設亮中心 1 顆；每解鎖 1 個英傑多亮 1 顆（風、火、雷、水），冷卻時慢慢呼吸閃爍。林克時間由中央向外擴散。")
++T("Champions", "四英傑能力")
++T("Stamina", "精力條")
+ T("Enemy outlines", "敵人輪廓線")
+ T("Item outlines", "物品輪廓線")
+ T("Outline thickness", "輪廓線粗細")
+diff --git a/runtime/ui/menu.mm b/runtime/ui/menu.mm
+index b94fdf8..1239037 100644
+--- a/runtime/ui/menu.mm
++++ b/runtime/ui/menu.mm
+@@ -2043,6 +2043,16 @@ static void tab_audio(void) {
+                    "Volume of the game's sound effects. Music and voices keep their volume. 0% mutes sound effects.")) {
+         g_settings.sfx_volume = (int)lroundf(sfx_pct);
+     }
++    {
++        static const char *const spk_modes[DS_SPEAKER_COUNT] = {"Off", "Layered", "Focused"};
++        opt_choice("DualSense speaker", &g_settings.dualsense_speaker_mode, spk_modes, DS_SPEAKER_COUNT, DS_SPEAKER_LAYERED,
++                   "USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).");
++        if (g_settings.dualsense_speaker_mode == DS_SPEAKER_OFF) opt_disable_next();
++        float sv = (float)g_settings.dualsense_speaker_volume;
++        if (opt_slider("DualSense speaker volume", &sv, DS_SPEAKER_VOL_MIN, DS_SPEAKER_VOL_MAX, 5, DS_SPEAKER_VOL_DEFAULT,
++                       "%g%%", "Hardware volume of the DualSense built-in speaker (USB only)."))
++            g_settings.dualsense_speaker_volume = (int)lroundf(sv);
++    }
+     static const char *const audio_out[AUDIO_OUT_COUNT] = {"Stereo", "Surround 5.1", "3D Headphones"};
+     opt_choice("Audio output", &g_settings.audio_output, audio_out, AUDIO_OUT_COUNT, AUDIO_OUT_STEREO,
+                "Stereo: two-channel mix. Surround 5.1: all six channels (front, centre, subwoofer and rear) for a 5.1 "
+@@ -2775,6 +2785,24 @@ static void tab_about(void) {
+                "On a DualSense, the trigger that draws the bow gets heavier like a string. With Steam Input off for the game.");
+     opt_toggle("DualSense haptics", &g_settings.dualsense_haptics, false,
+                "On a DualSense with a USB cable, vibration uses the controller's fine haptics with the game's own frequencies. Without a cable it stays the normal rumble. With Steam Input off for the game.");
++    opt_toggle("DualSense ambient haptics", &g_settings.dualsense_ambient_haptics, true,
++               "Extra grip effects for terrain, rain, snow, thunder, combat and runes. Speaker and lights are independent.");
++    {
++        static const char *const spk_modes[DS_SPEAKER_COUNT] = {"Off", "Layered", "Focused"};
++        opt_choice("DualSense speaker", &g_settings.dualsense_speaker_mode, spk_modes, DS_SPEAKER_COUNT, DS_SPEAKER_LAYERED,
++                   "USB: footsteps, weather, bow, parries and Sheikah cues. Only shared alerts are quieter on the main speakers: Layered -6 dB, Focused -12 dB (sensor -18 dB).");
++        if (g_settings.dualsense_speaker_mode == DS_SPEAKER_OFF) opt_disable_next();
++        float sv = (float)g_settings.dualsense_speaker_volume;
++        if (opt_slider("DualSense speaker volume", &sv, DS_SPEAKER_VOL_MIN, DS_SPEAKER_VOL_MAX, 5, DS_SPEAKER_VOL_DEFAULT,
++                       "%g%%", "Hardware volume of the DualSense built-in speaker (USB only)."))
++            g_settings.dualsense_speaker_volume = (int)lroundf(sv);
++        static const char *const lb_modes[DS_LIGHTBAR_COUNT] = {"Off", "Dynamic", "Health"};
++        opt_choice("DualSense light bar", &g_settings.dualsense_lightbar, lb_modes, DS_LIGHTBAR_COUNT, DS_LIGHTBAR_DYNAMIC,
++                   "Dynamic: reacts to damage, parries, Sheikah Sensor, Blood Moon, weather and runes. Health: shows Link's remaining hearts.");
++        static const char *const pl_modes[DS_PLED_COUNT] = {"Default", "Champions", "Stamina"};
++        opt_choice("DualSense player LEDs", &g_settings.dualsense_player_leds, pl_modes, DS_PLED_COUNT, DS_PLED_CHAMPIONS,
++                   "White LEDs: center on at start; +1 per unlocked Champion (wind, fire, lightning, water), slowly breathing on cooldown. Slow motion: center wave.");
++    }
+     opt_toggle("Free camera with both sticks", &g_settings.freecam_sticks, true,
+                "Clicking both sticks together turns the free camera on and off. Home on the keyboard always does. "
+                "While it's on: F8 or d-pad up changes the filter, [ and ] or d-pad left and right the hour, F7 or "
+diff --git a/runtime/vibration.h b/runtime/vibration.h
+index 7eff8a3..8ee239d 100644
+--- a/runtime/vibration.h
++++ b/runtime/vibration.h
+@@ -8,6 +8,7 @@ typedef struct SDL_Gamepad SDL_Gamepad;
+ 
+ void vibration_send(uint32_t handle, const VibrationValue *value);
+ VibrationValue vibration_get(uint32_t handle);
++void vibration_values(VibrationValue out[2]);  // left & right device values (runtime/hle/dualsense.c)
+ void vibration_permit(bool permitted);
+ bool vibration_permitted(void);
+ void vibration_clear(void);
+@@ -16,6 +17,7 @@ enum { TENSION_NONE, TENSION_RIGHT, TENSION_LEFT };
+ void vibration_update(SDL_Gamepad *pad, bool focused, int tension);
+ void vibration_pad_closed(SDL_Gamepad *pad);
+ void vibration_flush(void);
++void vibration_set_dualsense_hooks(bool (*on_update)(SDL_Gamepad *, bool, int), void (*on_closed)(SDL_Gamepad *));
+ // Controls > DualSense haptics (runtime/hle/dualsense_haptics.c): true while the rumble is played on that controller's
+ // actuators, so SDL's motors stay at zero. NULL: no controller. The window's event thread.
+ bool dualsense_haptics(SDL_Gamepad *pad);
+diff --git a/runtime/weather.c b/runtime/weather.c
+index d79fd58..e24fc66 100644
+--- a/runtime/weather.c
++++ b/runtime/weather.c
+@@ -140,6 +140,13 @@ void weather_frame(void) {
+     *(volatile int32_t *)(uintptr_t)(wm + 0x794) = 4;  // (as setWeatherType leaves it: the change is taken up)
+ }
+ 
++int weather_current(void) {
++    uint64_t wm = g_site.world_mgr ? *(const volatile uint64_t *)(uintptr_t)g_site.world_mgr : 0;
++    if (wm < GUEST_LO || wm > GUEST_HI - 0x7d2 || !*(const volatile uint32_t *)(uintptr_t)(wm + 0x5c0)) return -1;
++    uint8_t cur = *(const volatile uint8_t *)(uintptr_t)(wm + 0x7d1);
++    return cur < WEATHER_COUNT - 3 ? cur : -1;
++}
++
+ // weather: show | <name>: game (the game's own again), no_rain, no_storms, or one weather held (settings.h names)
+ static void cmd_weather(int argc, char **argv, ControlReply *r) {
+     static const char *const usage = "weather: use weather game, no_rain, no_storms, clear, cloudy, rain, heavy_rain, "
+@@ -158,8 +165,8 @@ static void cmd_weather(int argc, char **argv, ControlReply *r) {
+     control_text(r, "Weather: %s", w == 0 ? "the game's own" : g_weather_keys[w]);
+     uint64_t wm = g_site.world_mgr ? *(uint64_t *)(uintptr_t)g_site.world_mgr : 0;
+     if (wm && *(uint32_t *)(uintptr_t)(wm + 0x5c0)) {
+-        uint8_t cur = *(volatile uint8_t *)(uintptr_t)(wm + 0x7d1);
+-        if (cur < 9) {  // (the game's types, as g_weather_keys from 3 on)
++        int cur = weather_current();
++        if (cur >= 0) {
+             control_field_str(r, "now", g_weather_keys[3 + cur]);
+             control_text(r, "Now: %s", g_weather_keys[3 + cur]);
+         }
+diff --git a/tools/test_actions.c b/tools/test_actions.c
+index 650582a..df4fae4 100644
+--- a/tools/test_actions.c
++++ b/tools/test_actions.c
+@@ -1356,6 +1356,20 @@ static void any_layout_presses_every_button_and_no_other_action(void) {
+     play_reset();
+ }
+ 
++static void dualsense_actions_and_touchpad(void) {
++    play_reset();
++    act_set(BIND_DEV_PAD, ACT_BOW, PADB_LTRIGGER);
++    act_set(BIND_DEV_PAD, ACT_GUARD, PADB_RTRIGGER);
++    act_set2(BIND_DEV_PAD, ACT_BOW, SDL_GAMEPAD_BUTTON_TOUCHPAD);
++    uint64_t mask = BIT(ACT_GUARD) | BIT(ACT_BOW);
++    assert((tap(PAD(PADB_LTRIGGER)) & mask) == BIT(ACT_BOW));
++    assert((tap(PAD(PADB_RTRIGGER)) & mask) == BIT(ACT_GUARD));
++    assert((tap(PAD(SDL_GAMEPAD_BUTTON_TOUCHPAD)) & mask) == BIT(ACT_BOW));
++    act_set2(BIND_DEV_PAD, ACT_BOW, ACT_NONE);
++    assert(!(tap(PAD(SDL_GAMEPAD_BUTTON_TOUCHPAD)) & mask));
++    play_reset();
++}
++
+ int main(void) {
+     static const uint32_t k_masks_190[ACT_COUNT] = {
+         0x1, 0x2, 0x8, 0x10, 0x8, 0x1, 0x8, 0x2, 0x8, 0x2, 0x8, 0x8, 0x2, 0x4, 0x2, 0x40, 0x1, 0x80, 0x20, 0x8, 0x2,
+@@ -1364,6 +1378,7 @@ int main(void) {
+     memcpy(masks, k_masks_190, sizeof masks);
+     act_masks(masks);
+     defaults_are_untouched();
++    dualsense_actions_and_touchpad();
+     the_switch_button_comes_from_the_game_table();
+     swapped_jump_sprint_masks_keep_keyboard_bindings();
+     cleared_keyboard_keeps_the_swapped_controller();
+diff --git a/tools/test_assists.c b/tools/test_assists.c
+index 189f383..cd13bb9 100644
+--- a/tools/test_assists.c
++++ b/tools/test_assists.c
+@@ -9,7 +9,8 @@
+ 
+ Settings g_settings = {.weapon_wear = 100, .damage_taken = 100, .damage_dealt = 100, .stamina_drain = 100};
+ 
+-uint64_t plat_now_ns(void) { return 0; }  // (assists.c times Link's last damage for the Dynamic HUD)
++uint64_t plat_now_ns(void) { return 1000000; }
++uint64_t rt_link_damage_ns(void);
+ uint64_t framepace_game_frame(void) { return 0; }  // (assists.c counts the guard window in the game's frames)
+ float framepace_frame_ratio(void) { return 1; }
+ 
+@@ -66,8 +67,12 @@ int main(void) {
+     check(rt_stamina(f2u(100.0f), f2u(90.0f)) == f2u(100.0f), "infinite_stamina blocks drain");
+ 
+     // Damage multipliers sanity
++    g_settings.god_mode = true;
++    check(rt_link_life(20, 12) == 20 && rt_link_damage_ns() == 0, "no damage flash on immunity");
++    g_settings.god_mode = false;
+     g_settings.damage_taken = 50;
+     check(rt_link_life(20, 12) == 16, "50% damage_taken");
++    check(rt_link_damage_ns() == plat_now_ns(), "damage event after actual heart loss");
+     g_settings.damage_dealt = 200;
+     check(rt_life_cost(10, 100, 0) == 20, "200% damage_dealt");
+ 
