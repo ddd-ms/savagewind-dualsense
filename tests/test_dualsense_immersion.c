@@ -1761,7 +1761,8 @@ static void test_weather_and_output_modes(void) {
                 else assert(mock_led_rgb[c] == target);
             }
         }
-        if (snow || rain) assert(a > 0 && v > 0);
+        if (rain) assert(a > 0 && v > 0);
+        else if (snow) assert(a == 0 && v > 0);  // Snow wind stays on main speakers + VCM palm breeze (no 20 mm white-noise hiss!)
         else assert(a == 0 && v == 0);
         ambient[w] = v;
         Output tail;
@@ -2138,8 +2139,17 @@ static void test_material_layers(void) {
     sound_event("Water_Pl_MoveShallowSlow", .085f);
     expect_voices(2, 2);
     assert(active_voice(SPK_VOICE_STEP_WATER) == 1);
+    // Secondary Toe scuff (snd->light) emits VCM grip texture but ZERO duplicate speaker step!
+    start_scene(DS_SNOW);
+    sound_event("Mt_Snow_Pl_MoveNormal_ToeL", .085f);
+    Output toe_o = capture(2400);
+    assert(toe_o.spk == 0.0 && toe_o.peak > 0.0f);
+    sound_event("Mt_IceHard_Pl_MoveNormal_ToeR", .085f);
+    Output ice_toe = capture(2400);
+    assert(ice_toe.spk == 0.0 && ice_toe.peak > 0.0f);
+
     dualsense_reset();
-    puts("[PASS] 26. Long grass over thick snow, shallow snow, wet wood vs independent shallow and medium water");
+    puts("[PASS] 26. Long grass over thick snow, shallow snow, wet wood vs independent shallow/medium water & Toe speaker suppression");
 }
 
 static void test_storm_recovery(void) {

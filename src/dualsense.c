@@ -1023,6 +1023,28 @@ void dualsense_speaker_play_clip(int clip_id, float gain) {
         dualsense_speaker_step(DS_SPK_TACTILE_STEP_WATER, gain, 2);
     else if (clip_id == DS_CLIP_WATER_DEEP_2 || clip_id == DS_CLIP_WATER_IN)
         dualsense_speaker_step(DS_SPK_TACTILE_STEP_WATER, gain, 3);
+    else if (clip_id == DS_CLIP_SNOW_SHALLOW_L || clip_id == DS_CLIP_SNOW_SHALLOW_R)
+        dualsense_speaker_step(DS_SPK_TACTILE_STEP_SNOW, gain, 1);
+    else if (clip_id == DS_CLIP_SNOW_L || clip_id == DS_CLIP_SNOW_R)
+        dualsense_speaker_step(DS_SPK_TACTILE_STEP_SNOW, gain, 2);
+    else if (clip_id == DS_CLIP_SNOW_HEAVY_L || clip_id == DS_CLIP_SNOW_HEAVY_R)
+        dualsense_speaker_step(DS_SPK_TACTILE_STEP_SNOW, gain, 3);
+    else if (clip_id == DS_CLIP_ICE_L || clip_id == DS_CLIP_ICE_R)
+        dualsense_speaker_tactile(DS_SPK_TACTILE_STEP_ICE, gain);
+    else if (clip_id == DS_CLIP_SAND_L || clip_id == DS_CLIP_SAND_R)
+        dualsense_speaker_step(DS_SPK_TACTILE_STEP_SAND, gain, 2);
+    else if (clip_id == DS_CLIP_SAND_HEAVY_L || clip_id == DS_CLIP_SAND_HEAVY_R)
+        dualsense_speaker_step(DS_SPK_TACTILE_STEP_SAND, gain, 3);
+    else if (clip_id == DS_CLIP_GRASS_L || clip_id == DS_CLIP_GRASS_R)
+        dualsense_speaker_tactile(DS_SPK_TACTILE_STEP_GRASS, gain);
+    else if (clip_id == DS_CLIP_STONE_L || clip_id == DS_CLIP_STONE_R)
+        dualsense_speaker_tactile(DS_SPK_TACTILE_STEP_STONE, gain);
+    else if (clip_id == DS_CLIP_WOOD_L || clip_id == DS_CLIP_WOOD_R)
+        dualsense_speaker_step(DS_SPK_TACTILE_STEP_WOOD, gain, 2);
+    else if (clip_id == DS_CLIP_METAL_L || clip_id == DS_CLIP_METAL_R)
+        dualsense_speaker_step(DS_SPK_TACTILE_STEP_METAL, gain, 2);
+    else if (clip_id == DS_CLIP_BONE_1 || clip_id == DS_CLIP_BONE_2)
+        dualsense_speaker_tactile(DS_SPK_TACTILE_STEP_BONE, gain);
     else if (clip_id == DS_CLIP_SLOWMO_ENTER)
         dualsense_speaker_tactile(DS_SPK_TACTILE_SLOWMO_ENTER, gain);
 }
@@ -1046,7 +1068,9 @@ void ds_speaker_render_bus(float *out_mono, int n, double rate, bool allow_audio
     float rain_h = atomic_load_explicit(&g_spk_rain_heavy, memory_order_relaxed);
     bool rain_on = active && atomic_load_explicit(&g_spk_rain_active, memory_order_relaxed);
     float rain_tgt = rain_on ? fminf(1.0f, 0.025f * rain_l + 0.050f * rain_h) : 0.0f;
-    float snow_tgt = active ? atomic_load_explicit(&g_spk_snow, memory_order_relaxed) : 0;
+    // Snow weather wind stays on main speakers + VCM palm breeze + RGB (never synthetic white-noise hiss on 20 mm speaker).
+    float snow_tgt = 0.0f;
+    (void)g_spk_snow;
     // Smooth ~100 ms fade for rain whisper (clean fade-out on indoor/pause/menu/cutscene/unfocus)
     float k_rain = 1.0f - expf(-1.0f / (float)(rate * 0.100));
     float dt = (float)(1.0 / rate);
@@ -1378,9 +1402,10 @@ static bool spk_commit_pcm16(const int16_t *pcm16, size_t count, int rate, int c
     bool thunder = clip_id >= DS_CLIP_THUNDER_1 && clip_id <= DS_CLIP_THUNDER_3;
     bool bolt = clip_id == DS_CLIP_LIGHTNING_CRACK;
     bool water = clip_id >= DS_CLIP_WATER_SHALLOW_1 && clip_id <= DS_CLIP_WATER_OUT;
+    bool ground_foley = clip_id >= DS_CLIP_SNOW_SHALLOW_L && clip_id <= DS_CLIP_BONE_2;
     bool slowmo = clip_id == DS_CLIP_SLOWMO_ENTER;
     size_t skip = 0;
-    if (water) {
+    if (water || ground_foley) {
         int pk16 = 0;
         for (size_t i = 0; i < count; i++) {
             int a = pcm16[i] < 0 ? -(int)pcm16[i] : (int)pcm16[i];
@@ -1406,6 +1431,8 @@ static bool spk_commit_pcm16(const int16_t *pcm16, size_t count, int rate, int c
     else if (clip_id == DS_CLIP_WATER_SWIM_1 || clip_id == DS_CLIP_WATER_SWIM_2) cap_ms = 420;
     else if (clip_id == DS_CLIP_WATER_IN) cap_ms = 480;
     else if (clip_id == DS_CLIP_WATER_OUT) cap_ms = 380;
+    else if (clip_id == DS_CLIP_SNOW_HEAVY_L || clip_id == DS_CLIP_SNOW_HEAVY_R) cap_ms = 240;
+    else if (ground_foley) cap_ms = 180;
     if (cap_ms && count > (size_t)rate * cap_ms / 1000) count = (size_t)rate * cap_ms / 1000;
     size_t out_n = (size_t)(((uint64_t)count * USB_RATE + (uint64_t)rate / 2) / (uint64_t)rate);
     if (out_n == 0 || out_n > USB_RATE * 6) return false;
@@ -1422,8 +1449,9 @@ static bool spk_commit_pcm16(const int16_t *pcm16, size_t count, int rate, int c
     float dist_k = 1.0f - expf(-(float)TAU * 1650.0f / (float)USB_RATE);
     double energy = 0;
     size_t fade_out = bolt ? (USB_RATE * 140 / 1000) : thunder ? (USB_RATE * 110 / 1000) :
-                      slowmo ? (USB_RATE * 120 / 1000) : water ? (USB_RATE * 70 / 1000) : 0;
-    size_t fade_in = slowmo ? (USB_RATE * 25 / 1000) : water ? (USB_RATE * 3 / 1000) : (bolt || thunder) ? (USB_RATE * 2 / 1000) : 0;
+                      slowmo ? (USB_RATE * 120 / 1000) : water ? (USB_RATE * 70 / 1000) :
+                      ground_foley ? (USB_RATE * 18 / 1000) : 0;
+    size_t fade_in = slowmo ? (USB_RATE * 25 / 1000) : (water || ground_foley) ? (USB_RATE * 2 / 1000) : (bolt || thunder) ? (USB_RATE * 2 / 1000) : 0;
     for (size_t i = 0; i < out_n; i++) {
         double src = (double)i * step;
         size_t idx = (size_t)src;
@@ -1784,6 +1812,28 @@ void dualsense_speaker_load_clips(const char *romfs_dir) {
         {"Sound/Resource/M_Mt_Soil.bars", "Mt_Soil_Pl_MoveNormal_HeelL00", NULL, DS_CLIP_SOIL, DS_DUCK_NONE},
         {"Sound/Resource/M_Mt_GrassWithMud.bars", "Mt_GrassWithMud_Pl_MoveNormal_HeelL00", NULL, DS_CLIP_MUD, DS_DUCK_NONE},
         {"Sound/Resource/M_Mt_Cloth.bars", "Mt_Cloth_Pl_MoveNormal_HeelL00", NULL, DS_CLIP_CLOTH, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_SnowShallow.bars", "Mt_SnowShallow_Pl_MoveNormal_HeelL00", NULL, DS_CLIP_SNOW_SHALLOW_L, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_SnowShallow.bars", "Mt_SnowShallow_Pl_MoveNormal_HeelR00", NULL, DS_CLIP_SNOW_SHALLOW_R, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_Snow.bars", "Mt_Snow_Pl_MoveNormal_HeelL00", NULL, DS_CLIP_SNOW_L, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_Snow.bars", "Mt_Snow_Pl_MoveNormal_HeelR00", NULL, DS_CLIP_SNOW_R, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_HeavySnow.bars", "Mt_HeavySnow_Pl_MoveNormal_HeelL00", NULL, DS_CLIP_SNOW_HEAVY_L, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_HeavySnow.bars", "Mt_HeavySnow_Pl_MoveNormal_HeelR00", NULL, DS_CLIP_SNOW_HEAVY_R, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_IceHard.bars", "Mt_IceHard_Pl_MoveNormal_HeelL00", NULL, DS_CLIP_ICE_L, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_IceHard.bars", "Mt_IceHard_Pl_MoveNormal_HeelR00", NULL, DS_CLIP_ICE_R, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_Sand.bars", "Mt_Sand_Pl_MoveNormal_HeelL00", NULL, DS_CLIP_SAND_L, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_Sand.bars", "Mt_Sand_Pl_MoveNormal_HeelR00", NULL, DS_CLIP_SAND_R, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_HeavySand.bars", "Mt_HeavySand_Pl_MoveNormal_HeelL00", NULL, DS_CLIP_SAND_HEAVY_L, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_HeavySand.bars", "Mt_HeavySand_Pl_MoveNormal_HeelR00", NULL, DS_CLIP_SAND_HEAVY_R, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_Grass.bars", "Mt_Grass_Pl_MoveNormal_HeelL00", NULL, DS_CLIP_GRASS_L, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_Grass.bars", "Mt_Grass_Pl_MoveNormal_HeelR00", NULL, DS_CLIP_GRASS_R, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_Stone.bars", "Mt_Stone_Pl_MoveNormal_HeelL00", NULL, DS_CLIP_STONE_L, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_Stone.bars", "Mt_Stone_Pl_MoveNormal_HeelR00", NULL, DS_CLIP_STONE_R, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_Wood.bars", "Mt_Wood_Pl_MoveNormal_HeelL00", NULL, DS_CLIP_WOOD_L, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_Wood.bars", "Mt_Wood_Pl_MoveNormal_HeelR00", NULL, DS_CLIP_WOOD_R, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_Metal.bars", "Mt_Metal_Pl_MoveNormal_HeelL00", NULL, DS_CLIP_METAL_L, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_Metal.bars", "Mt_Metal_Pl_MoveNormal_HeelR00", NULL, DS_CLIP_METAL_R, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_Bone.bars", "Mt_Bone_Pl_MoveNormal_HeelL00", NULL, DS_CLIP_BONE_1, DS_DUCK_NONE},
+        {"Sound/Resource/M_Mt_BonePile.bars", "Mt_BonePile_Pl_MoveNormal_HeelL00", NULL, DS_CLIP_BONE_2, DS_DUCK_NONE},
         {"Voice/Common/NV_Korogu_Man_Young_Normal00.bars", "NV_Korogu_Man_Young_Normal00_HiddenKorok_Appear00", NULL,
          DS_CLIP_KOROK_APPEAR, DS_DUCK_CATB},
     };
@@ -1793,6 +1843,18 @@ void dualsense_speaker_load_clips(const char *romfs_dir) {
         "Sound/Resource/M_Mt_Soil.bars",
         "Sound/Resource/M_Mt_GrassWithMud.bars",
         "Sound/Resource/M_Mt_Cloth.bars",
+        "Sound/Resource/M_Mt_SnowShallow.bars",
+        "Sound/Resource/M_Mt_Snow.bars",
+        "Sound/Resource/M_Mt_HeavySnow.bars",
+        "Sound/Resource/M_Mt_IceHard.bars",
+        "Sound/Resource/M_Mt_Sand.bars",
+        "Sound/Resource/M_Mt_HeavySand.bars",
+        "Sound/Resource/M_Mt_Grass.bars",
+        "Sound/Resource/M_Mt_Stone.bars",
+        "Sound/Resource/M_Mt_Wood.bars",
+        "Sound/Resource/M_Mt_Metal.bars",
+        "Sound/Resource/M_Mt_Bone.bars",
+        "Sound/Resource/M_Mt_BonePile.bars",
         "Voice/Common/NV_Korogu_Man_Young_Normal00.bars",
     };
     int ok = 0;

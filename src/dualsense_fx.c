@@ -1314,27 +1314,35 @@ static void speaker_cue_for(const Snd *snd, float lvl) {
     case FX_STEP_WALK: case FX_STEP_RUN: case FX_STEP_DASH: case FX_STEP_BARE:
     case FX_LAND_WEAK: case FX_LAND: case FX_LAND_STRONG:
         if (is_step(snd)) {
+            // Skip secondary Toe scuffs on the controller speaker so each footfall emits ONE crisp studio Foley step
+            // instead of double-beat "tap-tap" / "shaker" artifacts (subtle VCM grip touch still renders).
+            if (snd->light) break;
             if (fx_crouched) g *= .55f;
             else if (snd->fx == FX_STEP_WALK || snd->fx == FX_STEP_BARE) g *= .80f;
-            if (snd->light) g *= .45f;
         }
-        switch (snd->ground) {
-        case G_GRASS: dualsense_speaker_tactile(DS_SPK_TACTILE_STEP_GRASS, g * 0.16f); break;
-        case G_STONE: dualsense_speaker_tactile(DS_SPK_TACTILE_STEP_STONE, g * 0.22f); break;
-        case G_WOOD:  dualsense_speaker_step(DS_SPK_TACTILE_STEP_WOOD,  g * .25f, snd->depth); break;
-        case G_METAL: dualsense_speaker_step(DS_SPK_TACTILE_STEP_METAL, g * .24f, snd->depth); break;
-        case G_WATER: {
-            unsigned n = atomic_fetch_add_explicit(&water_alt, 1, memory_order_relaxed);
-            dualsense_speaker_play_clip(DS_CLIP_WATER_SHALLOW_1 + (int)(n & 1u), g * .30f);
-            break;
-        }
-        case G_SAND:  dualsense_speaker_step(DS_SPK_TACTILE_STEP_SAND,  g * .26f, snd->depth); break;
-        case G_SNOW:  dualsense_speaker_step(DS_SPK_TACTILE_STEP_SNOW,  g * .30f, snd->depth); break;
-        case G_ICE:   dualsense_speaker_tactile(DS_SPK_TACTILE_STEP_ICE,   g * 0.26f); break;
-        case G_BONE:  dualsense_speaker_tactile(DS_SPK_TACTILE_STEP_BONE,  g * 0.26f); break;
-        case G_SOIL: dualsense_speaker_play_clip(snd->muddy ? DS_CLIP_MUD : DS_CLIP_SOIL, g * .14f); break;
-        case G_CLOTH: dualsense_speaker_play_clip(DS_CLIP_CLOTH, g * .10f); break;
-        default: dualsense_speaker_tactile(DS_SPK_TACTILE_STEP_CLOTH, g * .07f); break;
+        {
+            unsigned alt = snd->side == SIDE_R ? 1u : snd->side == SIDE_L ? 0u
+                         : (atomic_fetch_add_explicit(&water_alt, 1, memory_order_relaxed) & 1u);
+            switch (snd->ground) {
+            case G_GRASS: dualsense_speaker_play_clip(DS_CLIP_GRASS_L + (int)alt, g * .18f); break;
+            case G_STONE: dualsense_speaker_play_clip(DS_CLIP_STONE_L + (int)alt, g * .22f); break;
+            case G_WOOD:  dualsense_speaker_play_clip(DS_CLIP_WOOD_L  + (int)alt, g * .24f); break;
+            case G_METAL: dualsense_speaker_play_clip(DS_CLIP_METAL_L + (int)alt, g * .22f); break;
+            case G_WATER: dualsense_speaker_play_clip(DS_CLIP_WATER_SHALLOW_1 + (int)alt, g * .30f); break;
+            case G_SAND:
+                dualsense_speaker_play_clip((snd->depth >= 3 ? DS_CLIP_SAND_HEAVY_L : DS_CLIP_SAND_L) + (int)alt, g * .24f);
+                break;
+            case G_SNOW: {
+                int base = snd->depth <= 1 ? DS_CLIP_SNOW_SHALLOW_L : snd->depth >= 3 ? DS_CLIP_SNOW_HEAVY_L : DS_CLIP_SNOW_L;
+                dualsense_speaker_play_clip(base + (int)alt, g * .26f);
+                break;
+            }
+            case G_ICE:   dualsense_speaker_play_clip(DS_CLIP_ICE_L + (int)alt, g * .22f); break;
+            case G_BONE:  dualsense_speaker_play_clip(snd->depth >= 3 ? DS_CLIP_BONE_2 : DS_CLIP_BONE_1, g * .24f); break;
+            case G_SOIL:  dualsense_speaker_play_clip(snd->muddy ? DS_CLIP_MUD : DS_CLIP_SOIL, g * .14f); break;
+            case G_CLOTH: dualsense_speaker_play_clip(DS_CLIP_CLOTH, g * .10f); break;
+            default: dualsense_speaker_tactile(DS_SPK_TACTILE_STEP_CLOTH, g * .07f); break;
+            }
         }
         break;
     case FX_WADE: {
