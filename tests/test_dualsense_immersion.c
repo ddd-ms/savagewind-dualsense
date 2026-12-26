@@ -2886,6 +2886,144 @@ static void test_real_romfs_bfstm_decoders(const char *romfs_dir) {
     dualsense_reset();
 }
 
+static void test_cinema_lfe_haptics(void) {
+    // 1. Pure DSP verification: speech rejection, quiet floor, stereo L/R directionality, and 5.1 LFE subwoofer.
+    DsCinemaDsp dsp;
+    ds_cinema_dsp_init(&dsp, 48000);
+    float voice_pk = 0.0f;
+    for (int i = 0; i < 4800; i++) {
+        double t = (double)i / 48000.0;
+        // Loud male voice fundamentals + harmonics (180 + 360 + 720 Hz), no LFE
+        float v = 0.06f * (float)sin(TAU * 180.0 * t) + 0.07f * (float)sin(TAU * 360.0 * t) + 0.05f * (float)sin(TAU * 720.0 * t);
+        float ol = 0.0f, or_ = 0.0f;
+        ds_cinema_dsp_step(&dsp, v, v, 0.0f, &ol, &or_);
+        if (fabsf(ol) > voice_pk) voice_pk = fabsf(ol);
+        if (fabsf(or_) > voice_pk) voice_pk = fabsf(or_);
+    }
+    assert(voice_pk < 1e-4f);
+
+    ds_cinema_dsp_init(&dsp, 48000);
+    float quiet_pk = 0.0f;
+    for (int i = 0; i < 4800; i++) {
+        float q = 0.004f * (float)sin(TAU * 55.0 * (double)i / 48000.0);
+        float ol = 0.0f, or_ = 0.0f;
+        ds_cinema_dsp_step(&dsp, q, q, 0.0f, &ol, &or_);
+        if (fabsf(ol) > quiet_pk) quiet_pk = fabsf(ol);
+    }
+    assert(quiet_pk == 0.0f);
+
+    ds_cinema_dsp_init(&dsp, 48000);
+    float left_pk = 0.0f, right_pk = 0.0f;
+    for (int i = 0; i < 4800; i++) {
+        float boom = 0.08f * (float)sin(TAU * 55.0 * (double)i / 48000.0);
+        float ol = 0.0f, or_ = 0.0f;
+        ds_cinema_dsp_step(&dsp, boom, 0.0f, 0.0f, &ol, &or_);
+        if (fabsf(ol) > left_pk) left_pk = fabsf(ol);
+        if (fabsf(or_) > right_pk) right_pk = fabsf(or_);
+    }
+    assert(left_pk > 0.35f && right_pk < 1e-4f);
+
+    ds_cinema_dsp_init(&dsp, 48000);
+    float lfe_l = 0.0f, lfe_r = 0.0f;
+    for (int i = 0; i < 4800; i++) {
+        float sub = 0.035f * (float)sin(TAU * 45.0 * (double)i / 48000.0);
+        float ol = 0.0f, or_ = 0.0f;
+        ds_cinema_dsp_step(&dsp, 0.0f, 0.0f, sub, &ol, &or_);
+        if (fabsf(ol) > lfe_l) lfe_l = fabsf(ol);
+        if (fabsf(or_) > lfe_r) lfe_r = fabsf(or_);
+    }
+    assert(lfe_l > 0.40f && lfe_r > 0.40f && fabsf(lfe_l - lfe_r) < 1e-4f);
+
+    // 2. End-to-end session isolation: OFF in PLAY and DIALOGUE, ON in CUTSCENE/WebM movie (including >500 ms VFR stall).
+    start_scene(DS_CLEAR);
+    assert(!dualsense_cinema_audio_wanted());
+    float fl[240], fr[240], lfe[240];
+    for (int i = 0; i < 240; i++) {
+        fl[i] = 0.08f * (float)sin(TAU * 55.0 * (double)i / 48000.0);
+        fr[i] = fl[i];
+        lfe[i] = 0.04f * (float)sin(TAU * 45.0 * (double)i / 48000.0);
+    }
+    dualsense_cinema_audio(fl, fr, lfe, 240, 48000);
+    Output play_o = capture(480);
+    assert(play_o.peak == 0.0f && play_o.spk == 0.0);
+
+    // Dialogue mode: stays strictly OFF so NPC chatter never vibrates.
+    g_in_event = true;
+    g_dialogue_ui = true;
+    scene_frame(DS_CLEAR);
+    assert(!dualsense_cinema_audio_wanted());
+
+    // Pre-rendered WebM movie (Demo101_0.webm): even with subtitles (dialogue_ui=true) AND 3D VFR stalled 1.2s!
+    g_movie_playing_ui = true;
+    g_now_ns += MS(1200);
+    dualsense_update(scene_pad, true, TENSION_NONE);
+    hid_flush();
+    assert(dualsense_cinema_audio_wanted());
+    assert(mock_led_rgb[0] == 0 && mock_led_rgb[1] == 0 && mock_led_rgb[2] == 0);
+
+    // Feed 100 ms of Calamity Ganon eruption audio into the 48 kHz lock-free cinema tap and verify USB 48 kHz VCM!
+    float usb_pk_l = 0.0f, usb_pk_r = 0.0f;
+    double usb_spk = 0.0;
+    for (int blk = 0; blk < 20; blk++) {
+        for (int i = 0; i < 240; i++) {
+            double t = (double)(blk * 240 + i) / 48000.0;
+            fl[i] = 0.09f * (float)sin(TAU * 52.0 * t);
+            fr[i] = 0.03f * (float)sin(TAU * 52.0 * t);
+            lfe[i] = 0.035f * (float)sin(TAU * 42.0 * t);
+        }
+        dualsense_cinema_audio(fl, fr, lfe, 240, 48000);
+        Output o = capture(240);
+        if (o.left > usb_pk_l) usb_pk_l = o.left;
+        if (o.right > usb_pk_r) usb_pk_r = o.right;
+        if (o.spk > usb_spk) usb_spk = o.spk;
+    }
+    assert(usb_pk_l > 0.35f && usb_pk_r > 0.25f && usb_pk_l > usb_pk_r && usb_spk == 0.0);
+
+    // Bluetooth 3 kHz path also renders the exact same cinema sub-bass waveform!
+    for (int blk = 0; blk < 6; blk++) {
+        for (int i = 0; i < 240; i++) {
+            double t = (double)((20 + blk) * 240 + i) / 48000.0;
+            fl[i] = 0.08f * (float)sin(TAU * 50.0 * t);
+            fr[i] = fl[i];
+            lfe[i] = 0.035f * (float)sin(TAU * 40.0 * t);
+        }
+        dualsense_cinema_audio(fl, fr, lfe, 240, 48000);
+    }
+    float btl[BT_FRAMES], btr[BT_FRAMES];
+    synth_vcm(btl, btr, BT_FRAMES, BT_RATE);
+    float bt_pk = 0.0f;
+    for (int i = 0; i < BT_FRAMES; i++) {
+        if (fabsf(btl[i]) > bt_pk) bt_pk = fabsf(btl[i]);
+        if (fabsf(btr[i]) > bt_pk) bt_pk = fabsf(btr[i]);
+    }
+    assert(bt_pk > 0.25f);
+
+    // Priority yield: movie stop -> gameplay immediately silences cinema VCM on the next frame!
+    g_movie_playing_ui = false;
+    g_in_event = false;
+    g_dialogue_ui = false;
+    g_now_ns += MS(16);
+    scene_frame(DS_CLEAR);
+    assert(!dualsense_cinema_audio_wanted());
+    // Drain smooth 15 ms release ramp then verify dead-zero silence in gameplay.
+    capture(2400);
+    Output after = capture(480);
+    assert(after.peak < 1e-4f);
+
+    // Ambient haptics toggle OFF also silences cinema VCM even while a movie is playing.
+    g_movie_playing_ui = true;
+    g_settings.dualsense_ambient_haptics = false;
+    g_now_ns += MS(16);
+    dualsense_update(scene_pad, true, TENSION_NONE);
+    hid_flush();
+    assert(!dualsense_cinema_audio_wanted());
+    g_movie_playing_ui = false;
+    g_settings.dualsense_ambient_haptics = true;
+
+    dualsense_reset();
+    puts("[PASS] 35. Cutscene/movie cinema LFE haptics (voice rejection, stereo 5.1 LFE, USB+BT, >500ms VFR stall & gameplay isolation)");
+}
+
 int main(int argc, char **argv) {
     test_hid_packets();
     test_butterworth_hpf();
@@ -2921,8 +3059,9 @@ int main(int argc, char **argv) {
     test_bluetooth_haptics_and_transport_handoff();
     test_ceremony_lightbar_only_eviction_and_bfstm_safety();
     test_voice_ducking_and_blood_moon_lifecycle();
+    test_cinema_lfe_haptics();
     if (argc == 3 && !strcmp(argv[1], "--romfs"))
         test_real_romfs_bfstm_decoders(argv[2]);
-    puts("ALL 34 DualSense Immersion Engine test suites PASSED!");
+    puts("ALL 35 DualSense Immersion Engine test suites PASSED!");
     return 0;
 }

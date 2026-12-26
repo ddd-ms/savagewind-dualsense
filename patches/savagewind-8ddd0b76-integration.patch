@@ -837,7 +837,7 @@ index 3275485..6eeb5fc 100644
 +#endif
  }
 diff --git a/runtime/services/audio.c b/runtime/services/audio.c
-index c82e474..9c5dd15 100644
+index c82e474..f66224a 100644
 --- a/runtime/services/audio.c
 +++ b/runtime/services/audio.c
 @@ -17,6 +17,7 @@
@@ -848,7 +848,29 @@ index c82e474..9c5dd15 100644
  
  // ------------------------------------------------------------------ audren: a CPU mixer modelled on
  // Ryujinx's AudioRenderer (VoiceState / DataSourceHelper / StateUpdater, copies in notes/ryujinx_audio).
-@@ -973,6 +974,12 @@ static void request_update(Renderer *r, IpcReq *req, IpcResp *resp) {
+@@ -615,13 +616,21 @@ static void render_frame(Renderer *r, float *out, int mode) {
+     if (f) apply_effects(r, 0, f);
+     uint32_t out_ch = audio_output_channels(mode);
+     uint32_t inputs = f && r->sink_used ? (r->sink_inputs > 6 ? 6 : r->sink_inputs) : 2;
++    bool cinema = dualsense_cinema_audio_wanted() && N <= 1024;
++    float c_fl[1024], c_fr[1024], c_lfe[1024];
+     for (uint32_t i = 0; i < N; i++) {
+         float ch[6] = {0};
+         if (f && r->sink_used)
+             for (uint32_t c = 0; c < inputs; c++)
+                 if (r->sink_input[c] < f->bufs) ch[c] = f->buf[r->sink_input[c] * N + i] * f->volume * (1.0f / 32768.0f);
++        if (cinema) {
++            c_fl[i] = ch[0];
++            c_fr[i] = inputs >= 2 ? ch[1] : ch[0];
++            c_lfe[i] = inputs >= 4 ? ch[3] : 0.0f;
++        }
+         audio_mix_sample(&r->mix3d, ch, inputs, mode, out + i * out_ch);
+     }
++    if (cinema) dualsense_cinema_audio(c_fl, c_fr, c_lfe, N, r->sample_rate ? r->sample_rate : 48000);
+ }
+ 
+ // Output gain: menu volume times SAVAGEWIND_AUDIO_GAIN (applied live), muted if unfocused.
+@@ -973,6 +982,12 @@ static void request_update(Renderer *r, IpcReq *req, IpcResp *resp) {
      (void)resp;
  }
  
@@ -861,7 +883,7 @@ index c82e474..9c5dd15 100644
  // The renderer's output: a float SDL stream (NULL without a device or with SAVAGEWIND_NO_AUDIO), and with
  // SAVAGEWIND_AUDIO_WAV=<file> a recording of it.
  static SDL_AudioStream *output_open(uint32_t rate, uint32_t ch, FILE **wav) {
-@@ -988,6 +995,9 @@ static SDL_AudioStream *output_open(uint32_t rate, uint32_t ch, FILE **wav) {
+@@ -988,6 +1003,9 @@ static SDL_AudioStream *output_open(uint32_t rate, uint32_t ch, FILE **wav) {
      SDL_AudioSpec spec = {SDL_AUDIO_F32, (int)ch, (int)rate};
      SDL_AudioStream *st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
      if (!st) { LOG("[audren] SDL audio open failed: %s\n", SDL_GetError()); return NULL; }
@@ -871,7 +893,31 @@ index c82e474..9c5dd15 100644
      if (getenv("SAVAGEWIND_AUDIO_GAIN")) SDL_SetAudioStreamGain(st, (float)atof(getenv("SAVAGEWIND_AUDIO_GAIN")));
      SDL_ResumeAudioStreamDevice(st);
      return st;
-@@ -1280,6 +1290,7 @@ static void sdk_sensor_volume(uint64_t list) {
+@@ -1215,6 +1233,8 @@ static void sdk_take_sink(SdkRen *r, uint64_t list) {
+                 uint64_t a = buf + (uint64_t)idx * n * 4;
+                 if (idx >= 0 && in_guest(a, (uint64_t)n * 4)) ch[k] = (const int32_t *)(uintptr_t)a;
+             }
++            bool cinema = dualsense_cinema_audio_wanted();
++            float c_fl[1024], c_fr[1024], c_lfe[1024];
+             for (uint32_t s = 0; s < n; s++) {
+                 float v[6] = {0};
+                 for (uint32_t k = 0; k < inputs; k++) v[k] = ch[k] ? (float)ch[k][s] * (1.0f / 32768.0f) : 0.0f;
+@@ -1228,8 +1248,14 @@ static void sdk_take_sink(SdkRen *r, uint64_t list) {
+                     }
+                     in = m;
+                 }
++                if (cinema) {
++                    c_fl[s] = in[0];
++                    c_fr[s] = inputs >= 2 ? in[1] : in[0];
++                    c_lfe[s] = inputs >= 4 ? in[3] : 0.0f;
++                }
+                 audio_mix_sample(&r->mix3d, in, inputs, mode, r->out + s * out_ch);
+             }
++            if (cinema) dualsense_cinema_audio(c_fl, c_fr, c_lfe, n, r->rate ? r->rate : 48000);
+             r->out_n = n;
+             return;
+         }
+@@ -1280,6 +1306,7 @@ static void sdk_sensor_volume(uint64_t list) {
  static void sdk_process(Cpu *c) {
      uint64_t list = *(const uint64_t *)(uintptr_t)c->x[0], lr = c->x[30];
      sdk_sensor_volume(list);

@@ -2156,13 +2156,151 @@ static Actuator act[2];
 static float vcm_duck_gain = 1.0f;
 static _Atomic unsigned vcm_epoch;
 
+// ---- Cutscene / Pre-rendered Movie Cinema LFE Haptics (active strictly in DS_MODE_CUTSCENE)
+enum { DS_CINEMA_RING = 512, DS_CINEMA_MASK = DS_CINEMA_RING - 1 };
+#define DS_CINEMA_RATE 3000.0
+
+static _Atomic bool g_cinema_wanted;
+static _Atomic uint32_t g_cinema_gen;
+static _Atomic uint32_t g_cinema_wr;
+static _Atomic uint32_t g_cinema_rd;
+static float g_cinema_ring[DS_CINEMA_RING][2];
+static DsCinemaDsp g_cinema_dsp;
+static uint32_t g_cinema_dsp_gen;
+static float g_cinema_cur_l, g_cinema_cur_r, g_cinema_nxt_l, g_cinema_nxt_r;
+static double g_cinema_frac;
+static float g_cinema_yield;
+
+static void cinema_bq_lp(DsCinemaBiquad *q, double fc, double fs) {
+    double w = TAU * fc / fs, c = cos(w), s = sin(w), a = s / (2.0 * 0.7071067811865476);
+    double b0 = (1.0 - c) * 0.5, b1 = 1.0 - c, b2 = b0;
+    double a0 = 1.0 + a, a1 = -2.0 * c, a2 = 1.0 - a;
+    q->b0 = b0 / a0; q->b1 = b1 / a0; q->b2 = b2 / a0;
+    q->a1 = a1 / a0; q->a2 = a2 / a0;
+    q->x1 = q->x2 = q->y1 = q->y2 = 0.0;
+}
+
+static void cinema_bq_hp(DsCinemaBiquad *q, double fc, double fs) {
+    double w = TAU * fc / fs, c = cos(w), s = sin(w), a = s / (2.0 * 0.7071067811865476);
+    double b0 = (1.0 + c) * 0.5, b1 = -(1.0 + c), b2 = b0;
+    double a0 = 1.0 + a, a1 = -2.0 * c, a2 = 1.0 - a;
+    q->b0 = b0 / a0; q->b1 = b1 / a0; q->b2 = b2 / a0;
+    q->a1 = a1 / a0; q->a2 = a2 / a0;
+    q->x1 = q->x2 = q->y1 = q->y2 = 0.0;
+}
+
+static inline double cinema_bq_step(DsCinemaBiquad *q, double x) {
+    double y = q->b0 * x + q->b1 * q->x1 + q->b2 * q->x2 - q->a1 * q->y1 - q->a2 * q->y2;
+    q->x2 = q->x1; q->x1 = x;
+    q->y2 = q->y1; q->y1 = y;
+    return y;
+}
+
+static inline float cinema_smoothstep(float e0, float e1, float x) {
+    float t = (x - e0) / (e1 - e0);
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    return t * t * (3.0f - 2.0f * t);
+}
+
+void ds_cinema_dsp_init(DsCinemaDsp *d, uint32_t sample_rate) {
+    memset(d, 0, sizeof *d);
+    if (sample_rate < 8000 || sample_rate > 192000) sample_rate = 48000;
+    d->sample_rate = sample_rate;
+    double fs = (double)sample_rate;
+    for (int ch = 0; ch < 2; ch++) {
+        cinema_bq_lp(&d->lp[ch], 85.0, fs);
+        cinema_bq_hp(&d->hp[ch], 24.0, fs);
+    }
+    cinema_bq_lp(&d->lfe_lp, 110.0, fs);
+    cinema_bq_hp(&d->lfe_hp, 20.0, fs);
+    d->k_sub_atk  = 1.0f - expf(-1.0f / (float)(0.012 * fs));
+    d->k_sub_rel  = 1.0f - expf(-1.0f / (float)(0.090 * fs));
+    d->k_mid_atk  = 1.0f - expf(-1.0f / (float)(0.015 * fs));
+    d->k_mid_rel  = 1.0f - expf(-1.0f / (float)(0.080 * fs));
+    d->k_gate_atk = 1.0f - expf(-1.0f / (float)(0.020 * fs));
+    d->k_gate_rel = 1.0f - expf(-1.0f / (float)(0.140 * fs));
+    d->active = true;
+}
+
+void ds_cinema_dsp_step(DsCinemaDsp *d, float fl, float fr, float lfe, float *out_l, float *out_r) {
+    if (!isfinite(fl)) fl = 0.0f;
+    if (!isfinite(fr)) fr = 0.0f;
+    if (!isfinite(lfe)) lfe = 0.0f;
+    double slfe = cinema_bq_step(&d->lfe_lp, (double)lfe);
+    float hlfe = (float)cinema_bq_step(&d->lfe_hp, slfe);
+    float alfe = fabsf(hlfe);
+    d->lfe_env += (alfe - d->lfe_env) * (alfe > d->lfe_env ? d->k_sub_atk : d->k_sub_rel);
+    float lfe_g = cinema_smoothstep(0.003f, 0.012f, d->lfe_env);
+
+    float in[2] = {fl, fr};
+    float out[2] = {0.0f, 0.0f};
+    for (int ch = 0; ch < 2; ch++) {
+        double y = cinema_bq_step(&d->lp[ch], (double)in[ch]);
+        float sub = (float)cinema_bq_step(&d->hp[ch], y);
+        float asub = fabsf(sub);
+        float amid = fabsf(in[ch] - (float)y);
+        d->sub_env[ch] += (asub - d->sub_env[ch]) * (asub > d->sub_env[ch] ? d->k_sub_atk : d->k_sub_rel);
+        d->mid_env[ch] += (amid - d->mid_env[ch]) * (amid > d->mid_env[ch] ? d->k_mid_atk : d->k_mid_rel);
+        // Speech rejection: human voices sit predominantly above 140 Hz (sub/total ~0.10-0.16),
+        // whereas explosions, Calamity roars, and Guardian beams exceed 0.30-0.65.
+        float ratio = d->sub_env[ch] / (d->sub_env[ch] + d->mid_env[ch] + 1e-5f);
+        float sub_g = cinema_smoothstep(0.009f, 0.022f, d->sub_env[ch]) * cinema_smoothstep(0.28f, 0.45f, ratio);
+        float tgt = lfe_g > sub_g ? lfe_g : sub_g;
+        d->gate[ch] += (tgt - d->gate[ch]) * (tgt > d->gate[ch] ? d->k_gate_atk : d->k_gate_rel);
+        out[ch] = 0.88f * tanhf((sub * 11.5f + hlfe * 20.0f) * d->gate[ch]);
+    }
+    *out_l = out[0];
+    *out_r = out[1];
+}
+
+bool dualsense_cinema_audio_wanted(void) {
+    return atomic_load_explicit(&g_cinema_wanted, memory_order_relaxed);
+}
+
+void dualsense_cinema_audio(const float *fl, const float *fr, const float *lfe, uint32_t n, uint32_t sample_rate) {
+    if (!atomic_load_explicit(&g_cinema_wanted, memory_order_relaxed)) {
+        if (g_cinema_dsp.active) memset(&g_cinema_dsp, 0, sizeof g_cinema_dsp);
+        return;
+    }
+    if (!fl || !fr || !n) return;
+    if (sample_rate < 8000 || sample_rate > 192000) sample_rate = 48000;
+    uint32_t gen = atomic_load_explicit(&g_cinema_gen, memory_order_acquire);
+    if (!g_cinema_dsp.active || g_cinema_dsp.sample_rate != sample_rate || g_cinema_dsp_gen != gen) {
+        ds_cinema_dsp_init(&g_cinema_dsp, sample_rate);
+        g_cinema_dsp_gen = gen;
+    }
+    double step = DS_CINEMA_RATE / (double)sample_rate;
+    uint32_t wr = atomic_load_explicit(&g_cinema_wr, memory_order_relaxed);
+    uint32_t rd = atomic_load_explicit(&g_cinema_rd, memory_order_acquire);
+    for (uint32_t i = 0; i < n; i++) {
+        float ol = 0.0f, or_ = 0.0f;
+        ds_cinema_dsp_step(&g_cinema_dsp, fl[i], fr[i], lfe ? lfe[i] : 0.0f, &ol, &or_);
+        g_cinema_dsp.decim_phase += step;
+        if (g_cinema_dsp.decim_phase >= 1.0) {
+            g_cinema_dsp.decim_phase -= 1.0;
+            if ((uint32_t)(wr - rd) < DS_CINEMA_RING - 1) {
+                g_cinema_ring[wr & DS_CINEMA_MASK][0] = ol;
+                g_cinema_ring[wr & DS_CINEMA_MASK][1] = or_;
+                wr++;
+            }
+        }
+    }
+    atomic_store_explicit(&g_cinema_wr, wr, memory_order_release);
+}
+
 static void reset_actuators(void) {
     memset(act, 0, sizeof act);
     vcm_duck_gain = 1.0f;
+    g_cinema_cur_l = g_cinema_cur_r = g_cinema_nxt_l = g_cinema_nxt_r = 0.0f;
+    g_cinema_frac = 0.0;
+    g_cinema_yield = 0.0f;
+    atomic_store_explicit(&g_cinema_rd, atomic_load_explicit(&g_cinema_wr, memory_order_acquire), memory_order_release);
 }
 
-static void render_ceremony_vcm(float *fx_l, float *fx_r, int n, double rate, float gain) {
-    if (!g_settings.dualsense_ambient_haptics || gain <= 1e-4f) return;
+static bool render_ceremony_vcm(float *fx_l, float *fx_r, int n, double rate, float gain) {
+    if (!g_settings.dualsense_ambient_haptics || gain <= 1e-4f) return false;
+    bool active = false;
     double bin_step = (double)CERE_ENV_HZ / rate;
     float k_env = 1.0f - expf(-1.0f / (float)(rate * 0.012));  // smooth 12 ms envelope interpolation
     float fade_step = 1.0f / (float)(rate * 0.025);            // clean 25 ms skip fade-out
@@ -2225,9 +2363,62 @@ static void render_ceremony_vcm(float *fx_l, float *fx_r, int n, double rate, fl
             }
             fx_l[i] += amp * gl * sig;
             fx_r[i] += amp * gr * sig;
+            active = true;
         }
         if (done) atomic_store_explicit(&sl->state, 0, memory_order_release);
     }
+    return active;
+}
+
+static void render_cinema_vcm(float *fx_l, float *fx_r, int n, double rate, float gain, bool suppress) {
+    bool want = !suppress && g_settings.dualsense_ambient_haptics && gain > 1e-4f &&
+                atomic_load_explicit(&g_cinema_wanted, memory_order_relaxed);
+    uint32_t wr = atomic_load_explicit(&g_cinema_wr, memory_order_acquire);
+    uint32_t rd = atomic_load_explicit(&g_cinema_rd, memory_order_relaxed);
+    if (!want && g_cinema_yield <= 1e-4f) {
+        if (rd != wr) atomic_store_explicit(&g_cinema_rd, wr, memory_order_release);
+        g_cinema_cur_l = g_cinema_cur_r = g_cinema_nxt_l = g_cinema_nxt_r = 0.0f;
+        return;
+    }
+    // Cap buffered latency at ~32 ms (96 frames @ 3 kHz) so video/haptics never drift out of sync.
+    uint32_t avail = wr - rd;
+    if (avail > 96) {
+        rd = wr - 45;
+        avail = 45;
+    }
+    double step = DS_CINEMA_RATE / rate;
+    float k_yield = 1.0f - expf(-1.0f / (float)(rate * 0.015));
+    float k_decay = expf(-1.0f / (float)(rate * 0.008));
+    float target_yield = want ? 1.0f : 0.0f;
+    for (int i = 0; i < n; i++) {
+        g_cinema_yield += (target_yield - g_cinema_yield) * k_yield;
+        g_cinema_frac += step;
+        while (g_cinema_frac >= 1.0) {
+            g_cinema_frac -= 1.0;
+            g_cinema_cur_l = g_cinema_nxt_l;
+            g_cinema_cur_r = g_cinema_nxt_r;
+            if (avail > 0) {
+                g_cinema_nxt_l = g_cinema_ring[rd & DS_CINEMA_MASK][0];
+                g_cinema_nxt_r = g_cinema_ring[rd & DS_CINEMA_MASK][1];
+                rd++;
+                avail--;
+            } else {
+                g_cinema_nxt_l *= 0.85f;
+                g_cinema_nxt_r *= 0.85f;
+            }
+        }
+        float f = (float)g_cinema_frac;
+        float sl = g_cinema_cur_l + (g_cinema_nxt_l - g_cinema_cur_l) * f;
+        float sr = g_cinema_cur_r + (g_cinema_nxt_r - g_cinema_cur_r) * f;
+        if (avail == 0 && fabsf(g_cinema_nxt_l) < 1e-4f && fabsf(g_cinema_nxt_r) < 1e-4f) {
+            g_cinema_cur_l *= k_decay;
+            g_cinema_cur_r *= k_decay;
+        }
+        float g = gain * g_cinema_yield;
+        fx_l[i] += sl * g;
+        fx_r[i] += sr * g;
+    }
+    atomic_store_explicit(&g_cinema_rd, rd, memory_order_release);
 }
 
 static bool cere_lightbar_sample(uint64_t now, uint8_t out_rgb[3], float *out_alpha) {
@@ -2317,7 +2508,8 @@ static void synth_vcm(float *l, float *r, int n, double rate) {
     memset(fx_l, 0, sizeof(float) * (size_t)n);
     memset(fx_r, 0, sizeof(float) * (size_t)n);
     dualsense_fx_render(fx_l, fx_r, n, rate, gain);
-    if (native) render_ceremony_vcm(fx_l, fx_r, n, rate, gain);
+    bool cere_active = native && render_ceremony_vcm(fx_l, fx_r, n, rate, gain);
+    if (native) render_cinema_vcm(fx_l, fx_r, n, rate, gain, cere_active);
     ds_vcm_duck_mix(l, r, nat_l, nat_r, fx_l, fx_r, n, rate, native_amp, &vcm_duck_gain);
 }
 
@@ -3926,6 +4118,7 @@ RT_ON_RESET(dualsense_reset) {
     bump_duck_state(false, false, g_settings.dualsense_speaker_mode);
     spk_clear_slots();
     cere_clear_slots();
+    atomic_store_explicit(&g_cinema_wanted, false, memory_order_relaxed);
 
     if (tpad) {
         DsHidPacketSpec off = release_outputs();
@@ -4045,6 +4238,12 @@ bool dualsense_update(SDL_Gamepad *pad, bool focused, int bow_tension_hint) {
     }
     native_vcm_output = allow_native;
     world_output = playing;
+    bool cinema_want = allow_native && mode == DS_MODE_CUTSCENE &&
+                       g_settings.dualsense_ambient_haptics &&
+                       g_settings.dualsense_haptics && g_settings.rumble;
+    bool prev_cinema = atomic_load_explicit(&g_cinema_wanted, memory_order_relaxed);
+    if (cinema_want && !prev_cinema) atomic_fetch_add_explicit(&g_cinema_gen, 1, memory_order_release);
+    atomic_store_explicit(&g_cinema_wanted, cinema_want, memory_order_relaxed);
     // During DS_MODE_CUTSCENE / DS_MODE_DIALOGUE, keep fx_scene at DS_CUTSCENE so footsteps, rain, snow,
     // thunder, and controller speaker stay 100% silent while explicit interactive mini-events (chest open/kick,
     // cooking pot, Korok, Fairy/Mipha resurrection, heart up, item get, quest clear) still render pure VCM haptics!
@@ -4061,6 +4260,7 @@ void dualsense_pad_closed(SDL_Gamepad *gone) {
     if (tpad == gone) {
         native_vcm_output = false;
         world_output = false;
+        atomic_store_explicit(&g_cinema_wanted, false, memory_order_relaxed);
         vibration_clear();
         cere_clear_slots();
         dualsense_fx_enable(false, false);

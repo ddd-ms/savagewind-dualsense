@@ -409,6 +409,26 @@ void ds_stamina_update(DsStaminaTracker *st, bool play, float stamina, uint64_t 
 
 void ds_speaker_render_bus(float *out_mono, int n, double rate, bool allow_audio, float master_gain);
 
+// ---- Cutscene / Pre-rendered Movie Cinema LFE Haptics (active strictly in DS_MODE_CUTSCENE)
+typedef struct {
+    double b0, b1, b2, a1, a2;
+    double x1, x2, y1, y2;
+} DsCinemaBiquad;
+
+typedef struct {
+    uint32_t sample_rate;
+    DsCinemaBiquad lp[2], hp[2], lfe_lp, lfe_hp;
+    float sub_env[2], mid_env[2], lfe_env, gate[2];
+    float k_sub_atk, k_sub_rel, k_mid_atk, k_mid_rel, k_gate_atk, k_gate_rel;
+    double decim_phase;
+    bool active;
+} DsCinemaDsp;
+
+void ds_cinema_dsp_init(DsCinemaDsp *d, uint32_t sample_rate);
+void ds_cinema_dsp_step(DsCinemaDsp *d, float fl, float fr, float lfe, float *out_l, float *out_r);
+bool dualsense_cinema_audio_wanted(void);
+void dualsense_cinema_audio(const float *fl, const float *fr, const float *lfe, uint32_t n, uint32_t sample_rate);
+
 #ifdef __cplusplus
 }
 #endif
