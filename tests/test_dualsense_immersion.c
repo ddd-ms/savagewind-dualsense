@@ -2543,6 +2543,339 @@ static void test_systemic_event_and_movie_regressions(void) {
     puts("[PASS] 30. Systemic regressions: in-event mini-events (chest/cook/Korok/Mipha), WebM >500ms stall, & milestone envelopes");
 }
 
+static void test_sw_runtime_bridges(void) {
+    // 1. ds_frame_real_pause() + ds_resolve_session_mode(): covers production PAUSE_STATE 0/1/2/4,
+    //    AllPauseAndHide inside cutscenes, and Quick Wheel inside vs outside events.
+    assert(!ds_frame_real_pause(false, false, false, false, false));  // normal play
+    assert( ds_frame_real_pause(true,  false, false, false, false));  // PAUSE_STATE == 2 pause/inventory/map
+    assert( ds_frame_real_pause(false, true,  false, false, false));  // title screen
+    assert( ds_frame_real_pause(false, false, true,  false, false));  // quick wheel during play -> pause triggers/steps
+    assert(!ds_frame_real_pause(false, false, true,  true,  false));  // inside cutscene -> quick_ui/pause bits ignored
+    assert(!ds_frame_real_pause(false, false, true,  false, true ));  // inside WebM movie -> ignored
+    assert( ds_resolve_session_mode(false, false, ds_frame_real_pause(false, false, false, true, false),
+                                    false, false, true, false, true, false) == DS_MODE_CUTSCENE);
+    assert( ds_resolve_session_mode(false, false, ds_frame_real_pause(false, false, false, true, false),
+                                    false, false, true, false, true, true ) == DS_MODE_DIALOGUE);
+
+    // 2. ds_eval_player_memory() against synthetic BotW 1.9.0 Player struct (0x2004 bytes):
+    //    - Fresh save initializes c_wind/c_elec/c_fire to 3 with Clear_Remains* == false -> unlocked MUST stay 0!
+    static uint8_t pmem[0x2004];
+    memset(pmem, 0, sizeof pmem);
+    int32_t three = 3, zero = 0;
+    float max_stam = 1400.0f, cd_active = 42.5f;
+    uint32_t f_guard = 0x10u, f_crouch = 4u, f_tired = 0x00100000u;
+    memcpy(pmem + 0xc40,  &f_guard,  4);
+    memcpy(pmem + 0xcec,  &f_crouch, 4);
+    memcpy(pmem + 0xc44,  &f_tired,  4);
+    memcpy(pmem + 0x186c, &max_stam, 4);
+    memcpy(pmem + 0x1ccc, &three,    4);  // c_wind = 3 (fresh save default!)
+    memcpy(pmem + 0x1cd0, &three,    4);  // c_elec = 3 (fresh save default!)
+    memcpy(pmem + 0x1cd4, &three,    4);  // c_fire = 3 (fresh save default!)
+
+    DsPlayerMemSnapshot snap = {0};
+    ds_eval_player_memory(pmem, sizeof pmem, true, &snap);
+    assert(snap.valid && snap.guard_raised && snap.crouched && snap.game_tired);
+    assert(fabsf(snap.max_stamina - 1400.0f) < 1e-3f);
+    assert(snap.unlocked == 0 && !snap.r_wind && !snap.r_fire && !snap.r_elec && !snap.r_water);
+
+    // Unlock Wind + Water via Clear_Remains*, put Wind on cooldown, verify exact ready/cooldown split
+    snap.clear_wind = true;
+    snap.clear_water = true;
+    memcpy(pmem + 0x1ccc, &zero, 4);
+    memcpy(pmem + 0x1df8, &cd_active, 4);
+    ds_eval_player_memory(pmem, sizeof pmem, true, &snap);
+    assert(snap.unlocked == (1 | 8) && !snap.r_wind && snap.r_water && !snap.r_fire && !snap.r_elec);
+
+    // In cutscene (play=false): guard/crouch/tired MUST stay false while unlocked/ready stay readable for steady LEDs!
+    ds_eval_player_memory(pmem, sizeof pmem, false, &snap);
+    assert(snap.valid && !snap.guard_raised && !snap.crouched && !snap.game_tired);
+    assert(snap.unlocked == (1 | 8) && snap.r_water);
+
+    // Too-small / NULL buffer safely returns valid=false
+    ds_eval_player_memory(pmem, 0x100, true, &snap);
+    assert(!snap.valid);
+
+    // 3. VFR slot 0 Bullet Time vs non-slot-0 melee hitstop & context gate
+    uint8_t vfr[0x90];
+    uint8_t slots_mem[4 * 12];
+    memset(vfr, 0, sizeof vfr);
+    memset(slots_mem, 0, sizeof slots_mem);
+    uint32_t nslots = 4;
+    float one = 1.0f, slow = 0.05f, nanv = NAN;
+    memcpy(vfr + 0x78, &nslots, 4);
+    for (int i = 0; i < 4; i++) {
+        memcpy(slots_mem + i * 12 + 0x04, &one, 4);
+        memcpy(slots_mem + i * 12 + 0x08, &one, 4);
+    }
+    assert(!ds_vfr_slot0_is_slow(vfr, sizeof vfr, slots_mem, nslots));
+    // Melee hitstop slows slot 1 & slot 2 while slot 0 stays 1.0 -> MUST NOT trigger Bullet Time!
+    memcpy(slots_mem + 1 * 12 + 0x04, &slow, 4);
+    memcpy(slots_mem + 2 * 12 + 0x08, &slow, 4);
+    assert(!ds_vfr_slot0_is_slow(vfr, sizeof vfr, slots_mem, nslots));
+    // Genuine Bullet Time slows slot 0 -> triggers ONLY with bow/aim/dodge/ongoing context!
+    memcpy(slots_mem + 0 * 12 + 0x04, &slow, 4);
+    assert( ds_vfr_slot0_is_slow(vfr, sizeof vfr, slots_mem, nslots));
+    assert(!ds_slowmo_context_ok(DS_BOW_IDLE, false, false, false));
+    assert( ds_slowmo_context_ok(DS_BOW_DRAW, false, false, false));
+    assert( ds_slowmo_context_ok(DS_BOW_IDLE, true,  false, false));
+    assert( ds_slowmo_context_ok(DS_BOW_IDLE, false, true,  false));
+    assert( ds_slowmo_context_ok(DS_BOW_IDLE, false, false, true ));
+    // NaN / OOB safety
+    memcpy(slots_mem + 0 * 12 + 0x04, &nanv, 4);
+    memcpy(slots_mem + 0 * 12 + 0x08, &nanv, 4);
+    assert(!ds_vfr_slot0_is_slow(vfr, sizeof vfr, slots_mem, nslots));
+    assert(!ds_vfr_slot0_is_slow(vfr, 0x20, slots_mem, nslots));
+    puts("[PASS] 31. Production SW_RUNTIME bridges: real_pause, BotW 1.9.0 player memory snapshot & VFR slot 0 gating");
+}
+
+static uint32_t ref_ieee_crc32(uint8_t prefix, const uint8_t *data, size_t n) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t idx = 0; idx <= n; idx++) {
+        uint8_t b = (idx == 0) ? prefix : data[idx - 1];
+        c ^= b;
+        for (int k = 0; k < 8; k++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+    }
+    return ~c;
+}
+
+static void test_bluetooth_haptics_and_transport_handoff(void) {
+    // 1. Direct Bluetooth 0x32 3 kHz packet framing, int8 saturation & IEEE 802.3 CRC32 (standard & saxense formats)
+    float l[BT_FRAMES], r[BT_FRAMES];
+    for (int i = 0; i < BT_FRAMES; i++) {
+        l[i] = (i == 0) ? 2.0f : (i == 1) ? -2.0f : (i == 2) ? 0.0f : 0.5f * sinf((float)i * 0.25f);
+        r[i] = -l[i];
+    }
+    uint8_t rep[BT_REPORT];
+    for (int sax = 0; sax <= 1; sax++) {
+        bt_report(rep, l, r, 7, 42, sax != 0);
+        assert(rep[0] == 0x32u && rep[1] == (7u << 4));
+        if (sax) {
+            assert(rep[2] == 0x91u && rep[3] == 7u && rep[4] == 0xFEu && rep[9] == 0xFFu && rep[10] == 42u);
+            assert(rep[11] == 0x92u && rep[12] == BT_FRAMES * 2);
+            assert((int8_t)rep[13] == 127 && (int8_t)rep[14] == -128);
+            assert((int8_t)rep[15] == -128 && (int8_t)rep[16] == 127);
+            assert((int8_t)rep[17] == 0 && (int8_t)rep[18] == 0);
+        } else {
+            assert(rep[2] == 0x91u && rep[3] == 4u && rep[4] == 0x66u && rep[5] == 48u && rep[6] == 48u && rep[7] == 42u);
+            assert(rep[8] == 0x92u && rep[9] == BT_FRAMES * 2);
+            assert((int8_t)rep[10] == 127 && (int8_t)rep[11] == -128);
+            assert((int8_t)rep[12] == -128 && (int8_t)rep[13] == 127);
+            assert((int8_t)rep[14] == 0 && (int8_t)rep[15] == 0);
+        }
+        uint32_t expected_crc = ref_ieee_crc32(0xA2u, rep, BT_REPORT - 4);
+        uint32_t got_crc = (uint32_t)rep[BT_REPORT - 4] | ((uint32_t)rep[BT_REPORT - 3] << 8) |
+                           ((uint32_t)rep[BT_REPORT - 2] << 16) | ((uint32_t)rep[BT_REPORT - 1] << 24);
+        assert(got_crc == expected_crc);
+    }
+
+    // 2. Wired -> Wireless -> Wired transport handoff & Bluetooth 500 ms keepalive suppression (dirty-checked <=20 Hz)
+    start_scene(DS_CLEAR);
+    assert(mock_audio_cb != NULL);  // USB 4-ch stream open on wired DualSense
+    mock_conn = SDL_JOYSTICK_CONNECTION_WIRELESS;
+    g_now_ns += MS(100);
+    scene_frame(DS_CLEAR);
+    assert(mock_audio_cb == NULL);  // USB 4-ch stream MUST close when switching to Bluetooth!
+
+    unsigned fx_before_idle = mock_effect_count;
+    unsigned led_before_idle = mock_led_count;
+    for (int i = 0; i < 4; i++) {
+        g_now_ns += MS(600);  // >500 ms USB keepalive interval; Bluetooth MUST stay completely silent when idle!
+        scene_frame(DS_CLEAR);
+    }
+    assert(mock_effect_count == fx_before_idle && mock_led_count == led_before_idle);
+
+    // Plug USB cable back in -> USB 4-ch stream cleanly reopens after scan window!
+    mock_conn = SDL_JOYSTICK_CONNECTION_WIRED;
+    g_now_ns += MS(2100);
+    scene_frame(DS_CLEAR);
+    assert(mock_audio_cb != NULL);
+    dualsense_reset();
+    puts("[PASS] 32. Bluetooth 0x32 framing/CRC32 (std & saxense), wireless keepalive suppression & USB<->BT handoff");
+}
+
+static void test_ceremony_lightbar_only_eviction_and_bfstm_safety(void) {
+    // 1. Lightbar-only mode (dualsense_haptics=false, dualsense_ambient_haptics=false):
+    //    6 consecutive ceremonies (> CERE_SLOTS=4) MUST auto-reclaim/evict slots and keep pulsing RGB!
+    start_scene(DS_CLEAR);
+    g_settings.dualsense_haptics = false;
+    g_settings.dualsense_ambient_haptics = false;
+    g_settings.dualsense_lightbar = DS_LIGHTBAR_DYNAMIC;
+    g_in_event = true;
+    g_now_ns += MS(70);
+    scene_frame(DS_CLEAR);
+
+    static int16_t short_pcm[48000 / 5];  // 200 ms = 20 bins
+    for (int i = 0; i < (int)(sizeof short_pcm / 2); i++)
+        short_pcm[i] = (int16_t)(24000.0 * sin((double)i * 0.08));
+
+    static const int ids[6] = {
+        DS_CERE_TERM_TOUCH, DS_CERE_TERM_OPEN, DS_CERE_TERM_DRIP,
+        DS_CERE_PRIEST_MARK, DS_CERE_PRIEST_PROOF, DS_CERE_WARP_IN,
+    };
+    int16_t coefs[6][16];
+    for (int k = 0; k < 6; k++) {
+        for (int j = 0; j < 16; j++) coefs[k][j] = (int16_t)(500 + k * 37 + j * 3);
+        cere_register_coef((const uint8_t *)coefs[k], ids[k]);
+        assert(cere_commit_pcm16(short_pcm, sizeof short_pcm / 2, 48000, ids[k]));
+    }
+
+    // Fire 6 ceremonies back-to-back without ever calling render_ceremony_vcm() or drop_voice()!
+    for (int k = 0; k < 6; k++) {
+        g_now_ns += MS(70);
+        dualsense_speaker_on_voice(0xE000ull + (uint64_t)k, coefs[k]);
+        g_now_ns += MS(80);
+        scene_frame(DS_CLEAR);
+        assert(mock_led_rgb[0] > 0 || mock_led_rgb[1] > 0 || mock_led_rgb[2] > 0);
+    }
+    // Wait past 200 ms duration -> cere_lightbar_sample() auto-reclaims ALL expired slots back to #000000!
+    g_now_ns += MS(300);
+    scene_frame(DS_CLEAR);
+    assert(mock_led_rgb[0] == 0 && mock_led_rgb[1] == 0 && mock_led_rgb[2] == 0);
+    for (int i = 0; i < CERE_SLOTS; i++) assert(atomic_load(&g_cere_slots[i].state) == 0);
+
+    // 2. DS_LIGHTBAR_HEALTH and DS_LIGHTBAR_OFF MUST NOT be overridden by active ceremony glows!
+    g_settings.dualsense_lightbar = DS_LIGHTBAR_HEALTH;
+    g_now_ns += MS(700);
+    dualsense_speaker_on_voice(0xE100ull, coefs[5]);  // DS_CERE_WARP_IN
+    g_now_ns += MS(80);
+    scene_frame(DS_CLEAR);
+    assert(mock_led_rgb[0] == 0 && mock_led_rgb[1] == 0 && mock_led_rgb[2] == 0);  // Cinema black in Health mode, no Warp Cyan!
+
+    g_settings.dualsense_lightbar = DS_LIGHTBAR_OFF;
+    g_now_ns += MS(80);
+    scene_frame(DS_CLEAR);
+    assert(mock_led_rgb[0] == 0 && mock_led_rgb[1] == 0 && mock_led_rgb[2] == 0);
+    g_in_event = false;
+
+    // 3. Malformed / truncated / wrong-magic BFSTM safety for both load_bfstm_clip() & load_bfstm_ceremony()
+    uint8_t junk[128];
+    memset(junk, 0xAB, sizeof junk);
+    assert(!load_bfstm_clip(NULL, 0, DS_CLIP_PARRY, DS_DUCK_NONE));
+    assert(!load_bfstm_clip(junk, 16, DS_CLIP_PARRY, DS_DUCK_NONE));
+    assert(!load_bfstm_clip(junk, sizeof junk, DS_CLIP_PARRY, DS_DUCK_NONE));
+    assert(!load_bfstm_ceremony(NULL, 0, DS_CERE_WARP_IN));
+    assert(!load_bfstm_ceremony(junk, 16, DS_CERE_WARP_IN));
+    memcpy(junk, "FSTM\xFF\xFE", 6);
+    assert(!load_bfstm_ceremony(junk, sizeof junk, DS_CERE_WARP_IN));
+
+    dualsense_reset();
+    puts("[PASS] 33. Ceremony lightbar-only slot auto-reclaim/eviction, HEALTH/OFF isolation & malformed BFSTM safety");
+}
+
+static void test_voice_ducking_and_blood_moon_lifecycle(void) {
+    start_scene(DS_CLEAR);
+    int16_t c_sensor[16] = {71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86};
+    int16_t c_slate[16]  = {91, 92, 93, 94, 95, 96, 97, 98, 99, 10, 11, 12, 13, 14, 15, 16};
+    int16_t c_other[16]  = {31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46};
+    spk_register_coef_entry((const uint8_t *)c_sensor, DS_CLIP_SENSOR, DS_DUCK_SENSOR);
+    spk_register_coef_entry((const uint8_t *)c_slate,  DS_CLIP_SLATE_OPEN, DS_DUCK_CATB);
+
+    // Layered (-6 dB) -> Focused (-18 dB sensor / -12 dB Cat B) -> Cutscene (1.0f) -> Play -> Voice handle reuse -> Drop
+    uint32_t ep0 = dualsense_speaker_duck_epoch();
+    dualsense_speaker_on_voice(0x9001ull, c_sensor);
+    dualsense_speaker_on_voice(0x9002ull, c_slate);
+    assert(fabsf(dualsense_speaker_voice_duck(0x9001ull) - 0.50f) < 1e-4f);
+    assert(fabsf(dualsense_speaker_voice_duck(0x9002ull) - 0.50f) < 1e-4f);
+
+    g_settings.dualsense_speaker_mode = DS_SPEAKER_FOCUSED;
+    g_now_ns += MS(60);
+    scene_frame(DS_CLEAR);
+    uint32_t ep1 = dualsense_speaker_duck_epoch();
+    assert(ep1 > ep0);
+    assert(fabsf(dualsense_speaker_voice_duck(0x9001ull) - 0.12f) < 1e-4f);
+    assert(fabsf(dualsense_speaker_voice_duck(0x9002ull) - 0.25f) < 1e-4f);
+
+    // Entering cutscene MUST bump duck_epoch and restore main-speaker ducking to 1.0f!
+    g_in_event = true;
+    g_now_ns += MS(60);
+    scene_frame(DS_CLEAR);
+    uint32_t ep2 = dualsense_speaker_duck_epoch();
+    assert(ep2 > ep1);
+    assert(dualsense_speaker_voice_duck(0x9001ull) == 1.0f);
+    assert(dualsense_speaker_voice_duck(0x9002ull) == 1.0f);
+
+    // Returning to gameplay restores Focused ducking and bumps duck_epoch again
+    g_in_event = false;
+    g_now_ns += MS(60);
+    scene_frame(DS_CLEAR);
+    assert(dualsense_speaker_duck_epoch() > ep2);
+    assert(fabsf(dualsense_speaker_voice_duck(0x9001ull) - 0.12f) < 1e-4f);
+
+    // Reusing voice handle 0x9001 with an untracked sound clears its duck entry immediately
+    dualsense_speaker_on_voice(0x9001ull, c_other);
+    assert(dualsense_speaker_voice_duck(0x9001ull) == 1.0f);
+    assert(fabsf(dualsense_speaker_voice_duck(0x9002ull) - 0.25f) < 1e-4f);
+    dualsense_speaker_drop_voice(0x9002ull);
+    assert(dualsense_speaker_voice_duck(0x9002ull) == 1.0f);
+
+    // Blood Moon omen flag switches live lightbar to crimson breath and cleanly exits back to Link Green
+    dualsense_set_blood_moon(true);
+    g_now_ns += MS(70);
+    scene_frame(DS_CLEAR);
+    assert(mock_led_rgb[0] >= 80 && mock_led_rgb[1] <= 12 && mock_led_rgb[2] <= 24);
+    dualsense_set_blood_moon(false);
+    g_now_ns += MS(70);
+    scene_frame(DS_CLEAR);
+    assert(mock_led_rgb[1] >= 210);
+
+    dualsense_reset();
+    puts("[PASS] 34. Voice ducking lifecycle (Layered/Focused/Cutscene/reuse/drop) & Blood Moon state transitions");
+}
+
+static uint8_t *read_host_file(const char *path, size_t *out_sz) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz <= 0) { fclose(f); return NULL; }
+    fseek(f, 0, SEEK_SET);
+    uint8_t *buf = malloc((size_t)sz);
+    if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return NULL; }
+    fclose(f);
+    *out_sz = (size_t)sz;
+    return buf;
+}
+
+static void test_real_romfs_bfstm_decoders(const char *romfs_dir) {
+    dualsense_reset();
+    atomic_store(&g_cere_ncoefs, 0);
+    atomic_store(&g_spk_ncoefs, 0);
+
+    // 1. Decode Shield_JustGird.bfstm through production load_bfstm_clip()
+    char path[1200];
+    snprintf(path, sizeof path, "%s/Sound/Resource/Stream/Shield_JustGird.bfstm", romfs_dir);
+    size_t sz = 0;
+    uint8_t *buf = read_host_file(path, &sz);
+    assert(buf && load_bfstm_clip(buf, sz, DS_CLIP_PARRY, DS_DUCK_NONE));
+    assert(atomic_load(&g_clips[DS_CLIP_PARRY].ready) && g_clips[DS_CLIP_PARRY].len > 2000);
+    free(buf);
+
+    // 2. Decode ALL standalone .bfstm ceremony/milestone/warp streams through production load_bfstm_ceremony()
+    int tested = 0;
+    for (int id = 0; id < DS_CERE_COUNT; id++) {
+        if (k_cere_defs[id].bars_name) continue;
+        snprintf(path, sizeof path, "%s/%s", romfs_dir, k_cere_defs[id].rel);
+        buf = read_host_file(path, &sz);
+        assert(buf != NULL);
+        bool ok = load_bfstm_ceremony(buf, sz, id);
+        free(buf);
+        assert(ok && atomic_load(&g_cere[id].ready) && g_cere[id].nbins > 0);
+        uint8_t pk = 0;
+        for (int b = 0; b < g_cere[id].nbins; b++) if (g_cere[id].env[b] > pk) pk = g_cere[id].env[b];
+        assert(pk == 255);
+        tested++;
+    }
+    int ncoefs = atomic_load(&g_cere_ncoefs);
+    assert(tested == DS_CERE_COUNT - 1 && ncoefs > tested && ncoefs < CERE_COEF_MAX);
+    // Verify ZERO coefficient hash collisions across all registered ceremony channels
+    for (int i = 0; i < ncoefs; i++)
+        for (int j = i + 1; j < ncoefs; j++)
+            assert(g_cere_coefs[i].hash != g_cere_coefs[j].hash);
+    printf("[PASS] RomFS real BFSTM decode: %d/%d ceremony/warp streams + Shield_JustGird.bfstm (%d/%d coef keys, 0 collisions)\n",
+           tested, DS_CERE_COUNT - 1, ncoefs, CERE_COEF_MAX);
+    dualsense_reset();
+}
+
 int main(int argc, char **argv) {
     test_hid_packets();
     test_butterworth_hpf();
@@ -2574,6 +2907,12 @@ int main(int argc, char **argv) {
     test_cutscenes_movies_and_dialogue();
     test_shrine_ceremonies_and_warp();
     test_systemic_event_and_movie_regressions();
-    puts("ALL 30 DualSense Immersion Engine test suites PASSED!");
+    test_sw_runtime_bridges();
+    test_bluetooth_haptics_and_transport_handoff();
+    test_ceremony_lightbar_only_eviction_and_bfstm_safety();
+    test_voice_ducking_and_blood_moon_lifecycle();
+    if (argc == 3 && !strcmp(argv[1], "--romfs"))
+        test_real_romfs_bfstm_decoders(argv[2]);
+    puts("ALL 34 DualSense Immersion Engine test suites PASSED!");
     return 0;
 }

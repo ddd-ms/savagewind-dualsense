@@ -395,6 +395,74 @@ DsSessionMode ds_resolve_session_mode(bool menu, bool loading, bool paused, bool
     return DS_MODE_PLAY;
 }
 
+bool ds_frame_real_pause(bool menu_ui, bool title_ui, bool quick_ui, bool in_event, bool movie) {
+    return menu_ui || title_ui || (!in_event && !movie && quick_ui);
+}
+
+bool ds_slowmo_context_ok(uint32_t bow_state, bool aiming, bool dodge_recent, bool ongoing) {
+    return (bow_state != DS_BOW_IDLE) || aiming || dodge_recent || ongoing;
+}
+
+bool ds_vfr_slot0_is_slow(const uint8_t *vfr_mem, size_t vfr_len, const uint8_t *slots_mem, uint32_t nslots) {
+    if (!vfr_mem || vfr_len < 0x88 || !slots_mem || nslots == 0 || nslots > 64) return false;
+    uint32_t stored_n = 0;
+    memcpy(&stored_n, vfr_mem + 0x78, 4);
+    if (stored_n == 0 || stored_n > nslots) return false;
+    // BotW ksys::VFR::mTimeSpeedMultipliers slot 0 (+0x04 current, +0x08 target) is Player::isInSlowTime().
+    // Non-zero slots handle melee hitstop / enemy kill freezes and are intentionally ignored.
+    float cur0 = 1.0f, tgt0 = 1.0f;
+    memcpy(&cur0, slots_mem + 0x04, 4);
+    memcpy(&tgt0, slots_mem + 0x08, 4);
+    return (isfinite(cur0) && cur0 > 1e-4f && cur0 < 0.90f) ||
+           (isfinite(tgt0) && tgt0 > 1e-4f && tgt0 < 0.90f);
+}
+
+void ds_eval_player_memory(const uint8_t *player_mem, size_t player_len, bool play, DsPlayerMemSnapshot *io) {
+    if (!io) return;
+    io->valid = false;
+    io->guard_raised = io->crouched = io->game_tired = false;
+    io->max_stamina = 0.0f;
+    io->unlocked = 0;
+    io->r_wind = io->r_fire = io->r_elec = io->r_water = false;
+    io->c_wind = io->c_fire = io->c_elec = 0;
+    io->t_wind = io->t_fire = io->t_elec = io->t_water = 0.0f;
+    if (!player_mem || player_len < 0x2004) return;
+
+    uint32_t flags_c40 = 0, flags_cec = 0, flags_c44 = 0;
+    float max_stam = 0.0f;
+    memcpy(&flags_c40, player_mem + 0xc40, 4);
+    memcpy(&flags_cec, player_mem + 0xcec, 4);
+    memcpy(&flags_c44, player_mem + 0xc44, 4);
+    memcpy(&max_stam,  player_mem + 0x186c, 4);
+
+    io->valid = true;
+    io->guard_raised = play && ((flags_c40 & 0x10u) != 0);
+    io->crouched     = play && ((flags_cec & 4u) != 0);
+    io->game_tired   = play && ((flags_c44 & 0x00100000u) != 0);
+    if (isfinite(max_stam) && max_stam >= 1000.0f && max_stam <= 3500.0f)
+        io->max_stamina = max_stam;
+
+    memcpy(&io->c_wind,  player_mem + 0x1ccc, 4);
+    memcpy(&io->c_elec,  player_mem + 0x1cd0, 4);
+    memcpy(&io->c_fire,  player_mem + 0x1cd4, 4);
+    memcpy(&io->t_wind,  player_mem + 0x1df8, 4);
+    memcpy(&io->t_fire,  player_mem + 0x1e04, 4);
+    memcpy(&io->t_elec,  player_mem + 0x1e10, 4);
+    memcpy(&io->t_water, player_mem + 0x1e1c, 4);
+
+    // Strictly gate Champion unlock on live Clear_Remains* / hero_soul_* flags (never on c_wind/c_fire/c_elec > 0,
+    // which BotW initializes to 3 on a fresh save before any Divine Beast is cleared!).
+    bool u_wind  = io->hero_wind  || io->clear_wind;
+    bool u_fire  = io->hero_fire  || io->clear_fire;
+    bool u_elec  = io->hero_elec  || io->clear_elec;
+    bool u_water = io->hero_water || io->clear_water;
+    io->unlocked = (u_wind ? 1 : 0) | (u_fire ? 2 : 0) | (u_elec ? 4 : 0) | (u_water ? 8 : 0);
+    io->r_wind   = u_wind  && (io->hero_wind  || (io->c_wind > 0 && isfinite(io->t_wind)  && io->t_wind  <= 1e-4f));
+    io->r_fire   = u_fire  && (io->hero_fire  || (io->c_fire > 0 && isfinite(io->t_fire)  && io->t_fire  <= 1e-4f));
+    io->r_elec   = u_elec  && (io->hero_elec  || (io->c_elec > 0 && isfinite(io->t_elec)  && io->t_elec  <= 1e-4f));
+    io->r_water  = u_water && (io->hero_water || (isfinite(io->t_water) && io->t_water <= 1e-4f));
+}
+
 bool ds_should_send_led(const uint8_t cur_rgb[3], uint8_t cur_pled, uint8_t cur_mute,
                         const uint8_t last_rgb[3], uint8_t last_pled, uint8_t last_mute,
                         uint64_t now_ns, uint64_t last_sent_ns, bool valid) {
@@ -1225,7 +1293,6 @@ void ds_speaker_render_bus(float *out_mono, int n, double rate, bool allow_audio
     }
 }
 
-#ifdef SW_RUNTIME
 static inline uint16_t bars_rd16(const uint8_t *p, bool be) {
     return be ? (uint16_t)((p[0] << 8) | p[1]) : (uint16_t)(p[0] | (p[1] << 8));
 }
@@ -1235,6 +1302,18 @@ static inline uint32_t bars_rd32(const uint8_t *p, bool be) {
 }
 static inline int32_t bars_rd32i(const uint8_t *p, bool be) { return (int32_t)bars_rd32(p, be); }
 
+static void spk_register_coef_entry(const uint8_t coef_le[32], int clip_id, int duck_class) {
+    uint64_t h = spk_coef_hash(coef_le);
+    int cur = atomic_load_explicit(&g_spk_ncoefs, memory_order_relaxed);
+    for (int j = 0; j < cur; j++)
+        if (g_spk_coefs[j].hash == h) return;
+    if (cur < SPK_COEF_MAX) {
+        g_spk_coefs[cur] = (SpkCoefEntry){h, clip_id, duck_class};
+        atomic_store_explicit(&g_spk_ncoefs, cur + 1, memory_order_release);
+    }
+}
+
+#ifdef SW_RUNTIME
 // Extract all channel ADPCM coefficient hashes for a named wave in a BARS archive
 static void register_bars_coefs(const uint8_t *b, size_t n, const char *name, int clip_id, int duck_class) {
     if (!b || n < 16 || memcmp(b, "BARS", 4)) return;
@@ -1289,17 +1368,6 @@ static void register_bars_coefs(const uint8_t *b, size_t n, const char *name, in
             }
         }
         return;
-    }
-}
-
-static void spk_register_coef_entry(const uint8_t coef_le[32], int clip_id, int duck_class) {
-    uint64_t h = spk_coef_hash(coef_le);
-    int cur = atomic_load_explicit(&g_spk_ncoefs, memory_order_relaxed);
-    for (int j = 0; j < cur; j++)
-        if (g_spk_coefs[j].hash == h) return;
-    if (cur < SPK_COEF_MAX) {
-        g_spk_coefs[cur] = (SpkCoefEntry){h, clip_id, duck_class};
-        atomic_store_explicit(&g_spk_ncoefs, cur + 1, memory_order_release);
     }
 }
 #endif
@@ -1405,21 +1473,6 @@ static bool spk_commit_pcm16(const int16_t *pcm16, size_t count, int rate, int c
     g_clips[clip_id].len = (int)out_n;
     atomic_store_explicit(&g_clips[clip_id].ready, true, memory_order_release);
     return true;
-}
-
-#ifdef SW_RUNTIME
-static bool load_one_clip(const uint8_t *bars, size_t size, const char *name, int clip_id, int duck_class) {
-    if (duck_class != DS_DUCK_NONE) register_bars_coefs(bars, size, name, clip_id, duck_class);
-    int rate = 0;
-    size_t count = 0;
-    int16_t *pcm16 = ach_bars_sound(bars, size, name, &rate, &count);
-    if (!pcm16 || !rate || !count) {
-        free(pcm16);
-        return false;
-    }
-    bool ok = spk_commit_pcm16(pcm16, count, rate, clip_id);
-    free(pcm16);
-    return ok;
 }
 
 // Pre-decode a standalone Nintendo BFSTM DSP-ADPCM stream (e.g. Shield_JustGird.bfstm) & register all channel ADPCM coefs
@@ -1600,6 +1653,21 @@ static bool load_bfstm_ceremony(const uint8_t *d, size_t n, int cere_id) {
         }
     }
     bool ok = out_pos > 0 && cere_commit_pcm16(pcm16, out_pos, (int)rate, cere_id);
+    free(pcm16);
+    return ok;
+}
+
+#ifdef SW_RUNTIME
+static bool load_one_clip(const uint8_t *bars, size_t size, const char *name, int clip_id, int duck_class) {
+    if (duck_class != DS_DUCK_NONE) register_bars_coefs(bars, size, name, clip_id, duck_class);
+    int rate = 0;
+    size_t count = 0;
+    int16_t *pcm16 = ach_bars_sound(bars, size, name, &rate, &count);
+    if (!pcm16 || !rate || !count) {
+        free(pcm16);
+        return false;
+    }
+    bool ok = spk_commit_pcm16(pcm16, count, rate, clip_id);
     free(pcm16);
     return ok;
 }
@@ -1801,25 +1869,53 @@ static void cere_start(uint64_t voice, int cere_id, uint64_t now) {
         return;
     // Stereo streams acquire L+R voices in the same frame; 600 ms cooldown ensures exactly ONE ceremony track starts.
     if (!claim_cue(&g_cere[cere_id].last_ns, now, MS(600))) return;
+    // Reclaim any wall-clock-expired slots first (critical in lightbar-only mode where render_ceremony_vcm is skipped).
+    for (int i = 0; i < CERE_SLOTS; i++) {
+        int st = atomic_load_explicit(&g_cere_slots[i].state, memory_order_acquire);
+        if (st == 2) {
+            int sid = g_cere_slots[i].cere_id;
+            uint64_t dur = (sid >= 0 && sid < DS_CERE_COUNT) ? (uint64_t)g_cere[sid].nbins * MS(10) : 0;
+            if (now >= g_cere_slots[i].start_ns && now - g_cere_slots[i].start_ns >= dur)
+                atomic_compare_exchange_strong(&g_cere_slots[i].state, &st, 0);
+        }
+    }
+    int target = -1;
     for (int i = 0; i < CERE_SLOTS; i++) {
         int exp = 0;
         if (atomic_compare_exchange_strong(&g_cere_slots[i].state, &exp, 1)) {
-            g_cere_slots[i].voice = voice;
-            g_cere_slots[i].cere_id = cere_id;
-            g_cere_slots[i].start_ns = now;
-            g_cere_slots[i].bin_pos = 0.0;
-            g_cere_slots[i].phase_lo = 0.0;
-            g_cere_slots[i].phase_hi = 0.0;
-            g_cere_slots[i].pan_phase = 0.0;
-            g_cere_slots[i].env_slew = 0.0f;
-            g_cere_slots[i].prev_env = 0.0f;
-            g_cere_slots[i].fade = 1.0f;
-            atomic_store_explicit(&g_cere_slots[i].state, 2, memory_order_release);
-            if (ds_log())
-                LOG("[dualsense] ceremony/warp haptic start: id=%d (%d bins)\n", cere_id, g_cere[cere_id].nbins);
-            return;
+            target = i;
+            break;
         }
     }
+    if (target < 0) {
+        // All 4 slots still live: evict the oldest slot so rapid sequential ceremonies never starve.
+        int oldest = 0;
+        uint64_t best_ts = UINT64_MAX;
+        for (int i = 0; i < CERE_SLOTS; i++) {
+            int st = atomic_load_explicit(&g_cere_slots[i].state, memory_order_acquire);
+            if ((st == 2 || st == 3) && g_cere_slots[i].start_ns < best_ts) {
+                best_ts = g_cere_slots[i].start_ns;
+                oldest = i;
+            }
+        }
+        int exp = atomic_load_explicit(&g_cere_slots[oldest].state, memory_order_acquire);
+        if ((exp == 2 || exp == 3) && atomic_compare_exchange_strong(&g_cere_slots[oldest].state, &exp, 1))
+            target = oldest;
+    }
+    if (target < 0) return;
+    g_cere_slots[target].voice = voice;
+    g_cere_slots[target].cere_id = cere_id;
+    g_cere_slots[target].start_ns = now;
+    g_cere_slots[target].bin_pos = 0.0;
+    g_cere_slots[target].phase_lo = 0.0;
+    g_cere_slots[target].phase_hi = 0.0;
+    g_cere_slots[target].pan_phase = 0.0;
+    g_cere_slots[target].env_slew = 0.0f;
+    g_cere_slots[target].prev_env = 0.0f;
+    g_cere_slots[target].fade = 1.0f;
+    atomic_store_explicit(&g_cere_slots[target].state, 2, memory_order_release);
+    if (ds_log())
+        LOG("[dualsense] ceremony/warp haptic start: id=%d (%d bins)\n", cere_id, g_cere[cere_id].nbins);
 }
 
 void dualsense_speaker_on_voice(uint64_t voice, const int16_t *coefs) {
@@ -2086,7 +2182,10 @@ static bool cere_lightbar_sample(uint64_t now, uint8_t out_rgb[3], float *out_al
         uint64_t age_ns = now >= sl->start_ns ? now - sl->start_ns : 0;
         int bin = (int)(age_ns / MS(10));
         int nbins = g_cere[id].nbins;
-        if (bin < 0 || bin >= nbins) continue;
+        if (bin < 0 || bin >= nbins) {
+            if (bin >= nbins) atomic_compare_exchange_strong(&sl->state, &st, 0);  // auto-reclaim expired slot
+            continue;
+        }
         float e = (float)g_cere[id].env[bin] * (1.0f / 255.0f);
         float win = 1.0f;
         if (bin < 8) win = (float)(bin + 1) / 8.0f;
@@ -3121,22 +3220,27 @@ static void poll_player_state(uint64_t now, DsSessionMode mode, PlayerLedState *
         float stam = *(const volatile float *)(uintptr_t)(pinfo + 0xa4);
         out->stamina = stam;
 
-        // Read BotW 1.9.0 Player object first to obtain exact max stamina (+0x186c) and ground-truth exhausted bit (+0xc44 bit 20).
+        // Read BotW 1.9.0 Player object via shared ds_eval_player_memory() helper (covered by unit tests!).
         bool game_tired = false;
         uint64_t player = 0;
-        bool player_ok = false;
+        DsPlayerMemSnapshot snap = {0};
         if (read_state && g_game_version && strcmp(g_game_version, "1.9.0") == 0) {
             player = *(const volatile uint64_t *)(uintptr_t)(pinfo + 0x60);
-            player_ok = (player >= HEAP_BASE && player <= heap_top - 0x2004);
-            if (player_ok) {
-                // The game's guard and squat bits, also used by the guard and camera assists.
-                guard_raised = play && ((*(const volatile uint32_t *)(uintptr_t)(player + 0xc40) & 0x10u) != 0);
-                crouched = play && ((*(const volatile uint32_t *)(uintptr_t)(player + 0xcec) & 4u) != 0);
-                float max_stam = *(const volatile float *)(uintptr_t)(player + 0x186c);
-                if (isfinite(max_stam) && max_stam >= 1000.0f && max_stam <= 3500.0f)
-                    g_stam_tracker.max_stamina_seen = max_stam;
-                uint32_t flags_c44 = *(const volatile uint32_t *)(uintptr_t)(player + 0xc44);
-                game_tired = play && ((flags_c44 & 0x00100000u) != 0);
+            if (player >= HEAP_BASE && player <= heap_top - 0x2004) {
+                static uint32_t h_wind, h_fire, h_elec, h_water;
+                snap.hero_wind   = g_settings.hero_soul_wind;
+                snap.hero_fire   = g_settings.hero_soul_fire;
+                snap.hero_elec   = g_settings.hero_soul_electric;
+                snap.hero_water  = g_settings.hero_soul_water;
+                snap.clear_wind  = live_bool_flag(&h_wind,  "Clear_RemainsWind");
+                snap.clear_fire  = live_bool_flag(&h_fire,  "Clear_RemainsFire");
+                snap.clear_elec  = live_bool_flag(&h_elec,  "Clear_RemainsElectric");
+                snap.clear_water = live_bool_flag(&h_water, "Clear_RemainsWater");
+                ds_eval_player_memory((const uint8_t *)(uintptr_t)player, 0x2004, play, &snap);
+                guard_raised = snap.guard_raised;
+                crouched = snap.crouched;
+                game_tired = snap.game_tired;
+                if (snap.max_stamina >= 1000.0f) g_stam_tracker.max_stamina_seen = snap.max_stamina;
             }
         }
 
@@ -3170,48 +3274,29 @@ static void poll_player_state(uint64_t now, DsSessionMode mode, PlayerLedState *
             latched = false;
         }
         out->stamina_refilled = refilled;
-        if (player_ok) {
-            {
-                int32_t c_wind = *(const volatile int32_t *)(uintptr_t)(player + 0x1ccc);
-                int32_t c_elec = *(const volatile int32_t *)(uintptr_t)(player + 0x1cd0);
-                int32_t c_fire = *(const volatile int32_t *)(uintptr_t)(player + 0x1cd4);
-                float t_wind = *(const volatile float *)(uintptr_t)(player + 0x1df8);
-                float t_fire = *(const volatile float *)(uintptr_t)(player + 0x1e04);
-                float t_elec = *(const volatile float *)(uintptr_t)(player + 0x1e10);
-                float t_water = *(const volatile float *)(uintptr_t)(player + 0x1e1c);
-
-                // Query BotW's true live GameData flags (Clear_Remains*) instead of Player charge counts (+0x1ccc/+0x1cd0/+0x1cd4)
-                // or max timers (+0x1e20), which BotW initializes to 3 / 1440.0f on a fresh save before any Divine Beast is cleared!
-                static uint32_t h_wind, h_fire, h_elec, h_water;
-                bool u_wind  = g_settings.hero_soul_wind     || live_bool_flag(&h_wind,  "Clear_RemainsWind");
-                bool u_fire  = g_settings.hero_soul_fire     || live_bool_flag(&h_fire,  "Clear_RemainsFire");
-                bool u_elec  = g_settings.hero_soul_electric || live_bool_flag(&h_elec,  "Clear_RemainsElectric");
-                bool u_water = g_settings.hero_soul_water    || live_bool_flag(&h_water, "Clear_RemainsWater");
-                out->unlocked = (u_wind ? 1 : 0) | (u_fire ? 2 : 0) | (u_elec ? 4 : 0) | (u_water ? 8 : 0);
-
-                out->r_wind  = u_wind  && (g_settings.hero_soul_wind     || (c_wind > 0 && isfinite(t_wind) && t_wind <= 1e-4f));
-                out->r_fire  = u_fire  && (g_settings.hero_soul_fire     || (c_fire > 0 && isfinite(t_fire) && t_fire <= 1e-4f));
-                out->r_elec  = u_elec  && (g_settings.hero_soul_electric || (c_elec > 0 && isfinite(t_elec) && t_elec <= 1e-4f));
-                out->r_water = u_water && (g_settings.hero_soul_water    || (isfinite(t_water) && t_water <= 1e-4f));
-
-                if (play && g_champ_prev_valid && player == g_champ_prev_player) {
-                    if (u_wind && (c_wind < g_prev_c_wind || (g_prev_t_wind <= 0.01f && isfinite(t_wind) && t_wind > 0.01f)))
-                        dualsense_glow(DS_GLOW_REVALI, 1.0f);
-                    if (u_fire && (c_fire < g_prev_c_fire || (g_prev_t_fire <= 0.01f && isfinite(t_fire) && t_fire > 0.01f)))
-                        dualsense_glow(DS_GLOW_DARUK, 1.0f);
-                    if (u_elec && (c_elec < g_prev_c_elec || (g_prev_t_elec <= 0.01f && isfinite(t_elec) && t_elec > 0.01f)))
-                        dualsense_glow(DS_GLOW_URBOSA, 1.0f);
-                    if (u_water && g_prev_t_water <= 0.01f && isfinite(t_water) && t_water > 0.01f)
-                        dualsense_glow(DS_GLOW_MIPHA, 1.0f);
-                }
-                g_champ_prev_player = player;
-                g_champ_prev_valid = true;
-                g_prev_c_wind = c_wind; g_prev_c_fire = c_fire; g_prev_c_elec = c_elec;
-                g_prev_t_wind = isfinite(t_wind) ? t_wind : 0.0f;
-                g_prev_t_fire = isfinite(t_fire) ? t_fire : 0.0f;
-                g_prev_t_elec = isfinite(t_elec) ? t_elec : 0.0f;
-                g_prev_t_water = isfinite(t_water) ? t_water : 0.0f;
+        if (snap.valid) {
+            out->unlocked = snap.unlocked;
+            out->r_wind   = snap.r_wind;
+            out->r_fire   = snap.r_fire;
+            out->r_elec   = snap.r_elec;
+            out->r_water  = snap.r_water;
+            if (play && g_champ_prev_valid && player == g_champ_prev_player) {
+                if ((snap.unlocked & 1) && (snap.c_wind < g_prev_c_wind || (g_prev_t_wind <= 0.01f && isfinite(snap.t_wind) && snap.t_wind > 0.01f)))
+                    dualsense_glow(DS_GLOW_REVALI, 1.0f);
+                if ((snap.unlocked & 2) && (snap.c_fire < g_prev_c_fire || (g_prev_t_fire <= 0.01f && isfinite(snap.t_fire) && snap.t_fire > 0.01f)))
+                    dualsense_glow(DS_GLOW_DARUK, 1.0f);
+                if ((snap.unlocked & 4) && (snap.c_elec < g_prev_c_elec || (g_prev_t_elec <= 0.01f && isfinite(snap.t_elec) && snap.t_elec > 0.01f)))
+                    dualsense_glow(DS_GLOW_URBOSA, 1.0f);
+                if ((snap.unlocked & 8) && g_prev_t_water <= 0.01f && isfinite(snap.t_water) && snap.t_water > 0.01f)
+                    dualsense_glow(DS_GLOW_MIPHA, 1.0f);
             }
+            g_champ_prev_player = player;
+            g_champ_prev_valid = true;
+            g_prev_c_wind = snap.c_wind; g_prev_c_fire = snap.c_fire; g_prev_c_elec = snap.c_elec;
+            g_prev_t_wind  = isfinite(snap.t_wind)  ? snap.t_wind  : 0.0f;
+            g_prev_t_fire  = isfinite(snap.t_fire)  ? snap.t_fire  : 0.0f;
+            g_prev_t_elec  = isfinite(snap.t_elec)  ? snap.t_elec  : 0.0f;
+            g_prev_t_water = isfinite(snap.t_water) ? snap.t_water : 0.0f;
         } else {
             g_champ_prev_valid = false;
         }
@@ -3492,7 +3577,7 @@ static void hid_state_update(SDL_Gamepad *pad, bool focused, int bow_tension_hin
         // so melee hitstop / enemy kill freezes can never false-trigger Bullet Time cues.
         uint32_t bow_now = atomic_load_explicit(&g_bow_cur_state, memory_order_relaxed);
         bool dodge_recent = within_ns(now, atomic_load_explicit(&g_dodge_ns, memory_order_relaxed), MS(900));
-        bool slowmo_ctx = (bow_now != DS_BOW_IDLE) || input_aiming() || dodge_recent || (slowmo_start_ns != 0);
+        bool slowmo_ctx = ds_slowmo_context_ok(bow_now, input_aiming(), dodge_recent, slowmo_start_ns != 0);
         vfr_slowmo = led_play && framepace_slowmo() && slowmo_ctx;
         if (vfr_slowmo) dualsense_trigger_event(DS_TE_SLOWMO, 0);
 #endif
@@ -3727,7 +3812,7 @@ void dualsense_frame(bool menu) {
     title_ui = framepace_title_ui();
     // Do NOT use framepace_paused() (PAUSE_STATE != 0) during cutscenes: shrine/story cutscenes such as
     // Demo003_0 (AllPauseAndHide) set non-zero pause bits while playing. Outside events, quick wheel (state 4) pauses.
-    paused = menu_ui || title_ui || (!in_event && !movie && framepace_quick_ui());
+    paused = ds_frame_real_pause(menu_ui, title_ui, framepace_quick_ui(), in_event, movie);
 #else
     paused = framepace_paused();
 #endif

@@ -4,7 +4,7 @@
 [![Target: Savage Wind Recomp](https://img.shields.io/badge/Savage%20Wind%20Recomp-BotW%201.9.0-2ea44f)](https://github.com/Revivedx/SavageWindRecomp)
 [![Controller: Sony DualSense](https://img.shields.io/badge/Controller-PS5%20DualSense%20USB%204--Ch%20%2B%20BT-0070d1)](#dualsense-channel-matrix)
 [![Platform: Windows 11](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20SDL3-0078d4)](#quick-start-integrating-into-savage-wind-recomp)
-[![Tests: 30/30 + Hardware Verified](https://img.shields.io/badge/Tests-30%2F30%20Suites%20%7C%20Hardware%20Verified-brightgreen)](#verification--hardware-playtest-summary)
+[![Tests: 34/34 + Hardware Verified](https://img.shields.io/badge/Tests-34%2F34%20Suites%20%7C%20Hardware%20Verified-brightgreen)](#verification--hardware-playtest-summary)
 
 > **[English](#overview)** · **[中文介绍 · 塞尔达传说：旷野之息 PS5 手柄全特性适配](#中文介绍--功能亮点)** · **[Full SPEC v1.4 (中文)](docs/dualsense-spec.zh-Hans.md)** · **[Playtest Report](docs/dualsense-acceptance.zh-Hans.md)**
 
@@ -73,6 +73,9 @@ make test-dualsense-immersion test-dualsense-fx test-vibration test-assists test
 # Optional: verify all 31 local RomFS terrain sound banks against your own extracted RomFS
 ./build/test_dualsense_fx /path/to/extracted/romfs
 
+# Optional: verify all 56 ceremony/warp .bfstm streams + Shield_JustGird.bfstm against your own extracted RomFS
+./build/test_dualsense_immersion --romfs /path/to/extracted/romfs
+
 # Optional: export the 414-cell / 8,280-action terrain & weather verification matrix
 ./build/test_dualsense_immersion --matrix
 ```
@@ -96,7 +99,7 @@ savagewind-dualsense/
 ├── include/dualsense.h                            # Public engine & test API
 ├── src/dualsense.c                                # Unified 4-ch USB audio, coalesced HID worker, triggers, speaker & LEDs
 ├── src/dualsense_fx.c                             # Sound classifier, 11-ground timbres, weather & wet-step deduplication
-├── tests/test_dualsense_immersion.c               # 30 end-to-end test suites + 414-cell matrix runner (--matrix)
+├── tests/test_dualsense_immersion.c               # 34 end-to-end test suites + --romfs & --matrix runners
 ├── tests/test_dualsense_fx.c                      # Spectral, directional, wet-step, and 31-bank RomFS verification
 ├── patches/savagewind-8ddd0b76-integration.patch  # Clean wiring into SavageWindRecomp (base 8ddd0b76)
 ├── scripts/apply-to-savagewind.sh                 # One-step submodule + patch installer
@@ -114,7 +117,8 @@ savagewind-dualsense/
 ## Verification & Hardware Playtest Summary
 
 - **Hardware Playtest Verified** across multiple real gameplay sessions on physical wired Sony DualSense (`VID_054C&PID_0CE6`, firmware `0x630`, Windows 11, SDL3 3.4.22, 120 FPS) — covering native Bullet Time audio & VFR slot 0 melee hitstop separation, native 8-clip wading/swimming audio, pure cold-white `#DCF0FF` lightning double-flash without yellow leak, `Clear_Remains*` Champion unlock detection, and hardware-faded center-LED crouch/cooldown breathing (see [SPEC v1.2](docs/dualsense-spec.zh-Hans.md) and [Playtest Report](docs/dualsense-acceptance.zh-Hans.md)).
-- **30 / 30** DualSense Immersion Engine test suites passing (HID invariants `(r[0] & 0x02) == 0` and `(r[1] & 0x03) == 0`, 350 Hz HPF response, bow cancel/release/`#1676` safety, rain/snow/thunder timing at 30/60/120 FPS, pause/focus recovery with zero audio callbacks, guard/parry separation, Champion & crouch hardware-fade breathing, cutscene/movie (>500 ms VFR stall)/dialogue lifecycle isolation, `in_event` mini-event VCM allowlist, and 57-stream ceremony/milestone/warp envelope VCM + RGB).
+- **34 / 34** DualSense Immersion Engine test suites passing (HID invariants `(r[0] & 0x02) == 0` and `(r[1] & 0x03) == 0`, 350 Hz HPF response, bow cancel/release/`#1676` safety, rain/snow/thunder timing at 30/60/120 FPS, pause/focus recovery with zero audio callbacks, guard/parry separation, Champion & crouch hardware-fade breathing, cutscene/movie (>500 ms VFR stall)/dialogue lifecycle isolation, `in_event` mini-event VCM allowlist, 57-stream ceremony/milestone/warp envelope VCM + RGB, production `SW_RUNTIME` player-memory & VFR slot 0 bridges, Bluetooth `0x32` CRC32 & USB↔BT handoff, lightbar-only ceremony slot auto-reclaim/eviction, malformed BFSTM safety, and full voice-ducking & Blood Moon lifecycle).
+- **56 / 56** real local RomFS ceremony/warp `.bfstm` streams + `Shield_JustGird.bfstm` verified end-to-end via `test_dualsense_immersion --romfs` (`101 / 256` ADPCM keys, `0` hash collisions).
 - **414** terrain/weather combinations × 20 actions (**8,280** synthetic actions) passing via `test_dualsense_immersion --matrix`.
 - **31 / 31** local RomFS terrain move & landing `.bars` banks classified cleanly via `test_dualsense_fx`.
 - **14 / 14** UI localization tables verified with `0 missing` via `tools/i18n_check.py`.

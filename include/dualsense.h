@@ -87,6 +87,25 @@ typedef enum {
 
 DsSessionMode ds_resolve_session_mode(bool menu, bool loading, bool paused, bool title, bool ui_cap,
                                       bool focused, bool movie, bool in_event, bool dialogue);
+bool ds_frame_real_pause(bool menu_ui, bool title_ui, bool quick_ui, bool in_event, bool movie);
+bool ds_slowmo_context_ok(uint32_t bow_state, bool aiming, bool dodge_recent, bool ongoing);
+bool ds_vfr_slot0_is_slow(const uint8_t *vfr_mem, size_t vfr_len, const uint8_t *slots_mem, uint32_t nslots);
+
+typedef struct {
+    bool hero_wind, hero_fire, hero_elec, hero_water;
+    bool clear_wind, clear_fire, clear_elec, clear_water;
+    bool valid;
+    bool guard_raised;
+    bool crouched;
+    bool game_tired;
+    float max_stamina;
+    int unlocked;
+    bool r_wind, r_fire, r_elec, r_water;
+    int32_t c_wind, c_fire, c_elec;
+    float t_wind, t_fire, t_elec, t_water;
+} DsPlayerMemSnapshot;
+
+void ds_eval_player_memory(const uint8_t *player_mem, size_t player_len, bool play, DsPlayerMemSnapshot *io);
 void dualsense_fx_set_scene(DsWeather scene);
 DsWeather dualsense_fx_weather(uint64_t now);
 float ds_snow_gust(DsWeather weather, uint64_t now);

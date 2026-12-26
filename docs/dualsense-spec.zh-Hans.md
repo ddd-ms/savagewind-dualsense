@@ -4,7 +4,7 @@
 
 这份总表是入口。[附录 A：地面与天气 v0.3](dualsense-terrain-weather-spec.zh-Hans.md) 是其中一个专项，沿用 G、M、W、T、X、A 编号。附录的 414 个组合只计地面和水域，不代表整套手柄。
 
-**本次交付**：[实现与验收报告](dualsense-acceptance.zh-Hans.md) · [414 组软件实测明细](dualsense-matrix.csv)。本版已完成全部自动回归（8 个测试目标 / 30 组沉浸套件 / 31 个本机 RomFS 音库 / 57 段仪式与传送流音频 / 14 语种 UI）以及**多轮标准有线 DualSense（`VID_054C&PID_0CE6`，Windows 11）实机游玩测试验收**。
+**本次交付**：[实现与验收报告](dualsense-acceptance.zh-Hans.md) · [414 组软件实测明细](dualsense-matrix.csv)。本版已完成全部自动回归（8 个测试目标 / 34 组沉浸套件 / 31 个本机 RomFS 材质音库 / 57 段仪式与传送流音频生产解码器全量校验 / 14 语种 UI）以及**多轮标准有线 DualSense（`VID_054C&PID_0CE6`，Windows 11）实机游玩测试验收**。
 
 ## 1. 一次完整的游玩应该是什么感觉
 
