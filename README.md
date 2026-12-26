@@ -4,9 +4,9 @@
 [![Target: Savage Wind Recomp](https://img.shields.io/badge/Savage%20Wind%20Recomp-BotW%201.9.0-2ea44f)](https://github.com/Revivedx/SavageWindRecomp)
 [![Controller: Sony DualSense](https://img.shields.io/badge/Controller-PS5%20DualSense%20USB%204--Ch%20%2B%20BT-0070d1)](#dualsense-channel-matrix)
 [![Platform: Windows 11](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20SDL3-0078d4)](#quick-start-integrating-into-savage-wind-recomp)
-[![Tests: 28/28 + Hardware Verified](https://img.shields.io/badge/Tests-28%2F28%20Suites%20%7C%20Hardware%20Verified-brightgreen)](#verification--hardware-playtest-summary)
+[![Tests: 29/29 + Hardware Verified](https://img.shields.io/badge/Tests-29%2F29%20Suites%20%7C%20Hardware%20Verified-brightgreen)](#verification--hardware-playtest-summary)
 
-> **[English](#overview)** · **[中文介绍 · 塞尔达传说：旷野之息 PS5 手柄全特性适配](#中文介绍--功能亮点)** · **[Full SPEC v1.3 (中文)](docs/dualsense-spec.zh-Hans.md)** · **[Playtest Report](docs/dualsense-acceptance.zh-Hans.md)**
+> **[English](#overview)** · **[中文介绍 · 塞尔达传说：旷野之息 PS5 手柄全特性适配](#中文介绍--功能亮点)** · **[Full SPEC v1.4 (中文)](docs/dualsense-spec.zh-Hans.md)** · **[Playtest Report](docs/dualsense-acceptance.zh-Hans.md)**
 
 A complete, hardware-playtest-verified **Sony PlayStation 5 DualSense** immersion module for **[Savage Wind Recomp](https://github.com/Revivedx/SavageWindRecomp)** (*The Legend of Zelda: Breath of the Wild* 1.9.0 PC static recompilation on Windows).
 
@@ -25,7 +25,7 @@ Built and verified across multiple real gameplay sessions on **Windows 11 + wire
 - **VFR slot 0 Bullet Time gating (`vfr + 0x78/+0x80`)** so 120 FPS melee kill/hit freezes (`hitstop`) never false-trigger Bullet Time audio, haptics, or trigger curves.
 - **Storm acoustics & lighting tuned on real hardware**: thunder stays on main speakers + deep VCM rolling bass + pure cold-white-blue `#DCF0FF` 550 ms double-flash (zero yellow shock leak; zero 20 mm micro-speaker wind distortion).
 - **Hardware-faded 5 white player LEDs** (`out[43]` bit 5 `0x20` cleared for native firmware smooth fade): starts with center dot solid (`○○●○○`), smoothly breathes when crouching/sneaking (`player + 0xcec & 4`, never lighting a second LED), adds 1 outer LED per unlocked Champion strictly from live `Clear_Remains*` flags (ignoring BotW's fresh-save default charge count of `3`), and smoothly breathes during Champion cooldown.
-- **Cutscene, Pre-Rendered Movie & Dialogue Awareness**: 4-state lifecycle (`PLAY` / `CUTSCENE` / `DIALOGUE` / `PAUSED`) tracking both `EventMgr` and `g_movie_playing` (WebM/MP4 memories & cinematics). During cutscenes and movies, Nintendo's native `nn::hid` HD Rumble passes straight through (`native_only`) while adaptive triggers instantly release to `0x05`, controller speaker & main-speaker ducking go silent, RGB enters cinema blackout `#000000` (subtle crimson breath for Blood Moon cutscenes `Demo011_0` / `BloodyMoonRelief`), and 5 white LEDs hold steady without blinking; NPC dialogue preserves calm scene weather ambiance.
+- **Cutscene, Shrine Ceremony, Fast Travel & Dialogue Awareness**: 4-state lifecycle (`PLAY` / `CUTSCENE` / `DIALOGUE` / `PAUSED`) tracking `EventMgr`, `g_movie_playing` (WebM/MP4 memories), and real pause state without false pauses from `pc_cursor` dialogs or `AllPauseAndHide`. Native `nn::hid` HD Rumble passes straight through while triggers release to `0x05` and speaker/ducking stay silent. Ordinary cutscenes & movies enter cinema blackout `#000000` (subtle crimson breath for Blood Moon cutscenes), while **25 pre-analyzed local RomFS ceremony & warp streams** (Shrine Guidance Stone rune downloads `Demo003_0`, Monk Spirit Orb barrier shatter & absorption `Demo033_0`, and Fast Travel / Shrine warps `Demo005_0/1` & `Demo008_4`) drive exact 100 Hz audio-envelope-synced VCM haptics (with 25 ms fade-out on `+` skip) and synced Ancient Sheikah Blue / Sacred Gold / Warp Cyan lightbar pulses.
 - **Works alongside Steam without closing it**: USB-only 500 ms gentle LED keepalive reasserts both RGB and 5 white player LEDs (Bluetooth remains strictly dirty-checked ≤ 20 Hz), while microphone mute LED & power-save bits (`r[1] & 0x03`) are never touched.
 
 ---
@@ -96,12 +96,12 @@ savagewind-dualsense/
 ├── include/dualsense.h                            # Public engine & test API
 ├── src/dualsense.c                                # Unified 4-ch USB audio, coalesced HID worker, triggers, speaker & LEDs
 ├── src/dualsense_fx.c                             # Sound classifier, 11-ground timbres, weather & wet-step deduplication
-├── tests/test_dualsense_immersion.c               # 28 end-to-end test suites + 414-cell matrix runner (--matrix)
+├── tests/test_dualsense_immersion.c               # 29 end-to-end test suites + 414-cell matrix runner (--matrix)
 ├── tests/test_dualsense_fx.c                      # Spectral, directional, wet-step, and 31-bank RomFS verification
 ├── patches/savagewind-8ddd0b76-integration.patch  # Clean wiring into SavageWindRecomp (base 8ddd0b76)
 ├── scripts/apply-to-savagewind.sh                 # One-step submodule + patch installer
 ├── docs/
-│   ├── dualsense-spec.zh-Hans.md                  # Full DualSense SPEC v1.3 (中文，含实机调优与过场适配记录)
+│   ├── dualsense-spec.zh-Hans.md                  # Full DualSense SPEC v1.4 (中文，含实机调优与仪式/传送记录)
 │   ├── dualsense-terrain-weather-spec.zh-Hans.md  # Terrain & weather appendix A v0.3 (414 combinations)
 │   ├── dualsense-acceptance.zh-Hans.md            # Hardware playtest & verification report
 │   └── dualsense-matrix.csv                       # 414-row / 8,280-action software verification matrix
@@ -114,7 +114,7 @@ savagewind-dualsense/
 ## Verification & Hardware Playtest Summary
 
 - **Hardware Playtest Verified** across multiple real gameplay sessions on physical wired Sony DualSense (`VID_054C&PID_0CE6`, firmware `0x630`, Windows 11, SDL3 3.4.22, 120 FPS) — covering native Bullet Time audio & VFR slot 0 melee hitstop separation, native 8-clip wading/swimming audio, pure cold-white `#DCF0FF` lightning double-flash without yellow leak, `Clear_Remains*` Champion unlock detection, and hardware-faded center-LED crouch/cooldown breathing (see [SPEC v1.2](docs/dualsense-spec.zh-Hans.md) and [Playtest Report](docs/dualsense-acceptance.zh-Hans.md)).
-- **28 / 28** DualSense Immersion Engine test suites passing (HID invariants `(r[0] & 0x02) == 0` and `(r[1] & 0x03) == 0`, 350 Hz HPF response, bow cancel/release/`#1676` safety, rain/snow/thunder timing at 30/60/120 FPS, pause/focus recovery with zero audio callbacks, guard/parry separation, Champion & crouch hardware-fade breathing, and cutscene / pre-rendered movie / Blood Moon / dialogue lifecycle isolation).
+- **29 / 29** DualSense Immersion Engine test suites passing (HID invariants `(r[0] & 0x02) == 0` and `(r[1] & 0x03) == 0`, 350 Hz HPF response, bow cancel/release/`#1676` safety, rain/snow/thunder timing at 30/60/120 FPS, pause/focus recovery with zero audio callbacks, guard/parry separation, Champion & crouch hardware-fade breathing, cutscene/movie/dialogue lifecycle isolation, and 25-stream shrine ceremony & fast-travel warp envelope VCM + RGB).
 - **414** terrain/weather combinations × 20 actions (**8,280** synthetic actions) passing via `test_dualsense_immersion --matrix`.
 - **31 / 31** local RomFS terrain move & landing `.bars` banks classified cleanly via `test_dualsense_fx`.
 - **14 / 14** UI localization tables verified with `0 missing` via `tools/i18n_check.py`.
@@ -131,9 +131,9 @@ savagewind-dualsense/
 - **触控板 RGB 灯带**：动态事件优先级灯带（受击 > 盾反 > 闪电双闪 > 英杰 > 林克时间 > 残血 > 空精力 > 符文/感应器 > 血月 > 战斗/元素 > 天气底色 > 林克绿），雷雨统一使用纯冷白蓝 `#DCF0FF` 550 ms 双闪（彻底消除黄色串色），并提供「生命值 / 关闭」模式及有线 USB 500 ms 保活（无需关闭 Steam）。
 - **5 颗白灯指示灯**：默认「四英杰能力」模式——开局仅常亮中心 1 颗 `○○●○○`，蹲下潜行时中心灯通过清除 `out[43]` bit `0x20` 启用 DualSense 硬件平滑淡入淡出变为呼吸灯（不多亮第二颗）；英杰解锁严格依据实时 `Clear_Remains*` 标记，每解锁 1 个英杰多亮 1 颗（风/火/中心/雷/水），冷却中慢速平滑呼吸闪烁；另支持手动切换「精力条」与「系统默认」模式，绝不触碰麦克风橙灯与静音位。
 
-- **过场动画、预渲染播片与 NPC 对话四态适配**：区分正常游玩、即时过场 / WebM 播片（`g_movie_playing`）、NPC 对话与真暂停；过场与播片期间**纯直通任天堂原生 HD 震动**，自适应扳机立即 `0x05` 卸力，彻底静音小喇叭与主音箱闪避，RGB 进入影院全暗 `#000000`（血月过场保留柔和暗红呼吸），5 颗白灯保持真实稳态不闪烁；NPC 对话保留场景天气底色不跳菜单暗绿。
+- **过场动画、神庙仪式（勇导石/克服之证）、传送与 NPC 对话适配**：四态隔离（正常游玩 / 即时过场与 WebM 播片 / NPC 对话 / 真实暂停），修复 `pc_cursor` 与过场暂停位误杀原生震动的问题；过场期间直通任天堂原生 HD 震动、扳机即时卸力、小喇叭与主声闪避全停；普通过场与播片 RGB 影院全暗 `#000000`（血月过场保留暗红呼吸）；**神庙勇导石添加道具（`Demo003_0`）、拿克服之证（`Demo033_0`）与传送（`Demo005_0/1`、`Demo008_4`）** 按本机 25 段真实音频包络同步驱动握把 VCM 震动（支持按 `+` 跳过 25 ms 淡出）与古代希卡蓝/圣金/传送青蓝灯带脉冲；NPC 对话保留场景天气底色。
 
-详见完整文档：[全功能 SPEC v1.3](docs/dualsense-spec.zh-Hans.md) · [地面与天气附录 v0.3](docs/dualsense-terrain-weather-spec.zh-Hans.md) · [实机实现与验收报告](docs/dualsense-acceptance.zh-Hans.md) · [414 组测试明细 CSV](docs/dualsense-matrix.csv)。
+详见完整文档：[全功能 SPEC v1.4](docs/dualsense-spec.zh-Hans.md) · [地面与天气附录 v0.3](docs/dualsense-terrain-weather-spec.zh-Hans.md) · [实机实现与验收报告](docs/dualsense-acceptance.zh-Hans.md) · [414 组测试明细 CSV](docs/dualsense-matrix.csv)。
 
 ---
 

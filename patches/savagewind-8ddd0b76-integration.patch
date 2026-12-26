@@ -499,7 +499,7 @@ index 488966f..e28b0ae 100644
      if (!framepace_on()) {
          g_frame_ratio = VF(float, vfr, VFR_RATIO);
 diff --git a/runtime/hle/input.c b/runtime/hle/input.c
-index 12c26cf..6430aa2 100644
+index 12c26cf..3340717 100644
 --- a/runtime/hle/input.c
 +++ b/runtime/hle/input.c
 @@ -24,6 +24,7 @@
@@ -528,17 +528,19 @@ index 12c26cf..6430aa2 100644
      }
      {   // The free camera (hle/freecam.c): both stick clicks together turn it on and off (with the Controls option off they
          // only turn it off); while it is on the controller moves it and the game sees the controller at rest
-@@ -479,6 +489,9 @@ void input_cam_frame(float ratio) {
+@@ -479,6 +489,11 @@ void input_cam_frame(float ratio) {
      pc_cursor_frame();
      pc_menu_active = framepace_menu_ui() || framepace_title_ui() || pc_cursor_active();
      if (pc_menu_active) pc_bow_wanted = false;
 +#ifdef SW_RUNTIME
-+    dualsense_frame(pc_menu_active);
++    // Pass only real pause/title menus (not pc_cursor_active(), which is also true during NPC dialogue,
++    // shrine monk messages, item-get popups, and quick menus) so native HD rumble & dialogue mode stay live.
++    dualsense_frame(framepace_menu_ui() || framepace_title_ui());
 +#endif
      pc_gyro_scene_tick();
      if (dualstick_on()) {  // (ratio: this frame's length in 30 fps frames)
          uint64_t held = pad_buttons;
-@@ -680,24 +693,43 @@ static uint32_t bow_settled(uint32_t state, uint64_t now) {
+@@ -680,24 +695,43 @@ static uint32_t bow_settled(uint32_t state, uint64_t now) {
      return now > since && now - since > 1500000000ull ? BOW_IDLE : BOW_SHOT;
  }
  
@@ -591,7 +593,7 @@ index 12c26cf..6430aa2 100644
      return bow != BOW_IDLE && bow != BOW_SHOT ? t : TENSION_NONE;
  }
  
-@@ -707,7 +739,7 @@ static int bow_tension(void) {
+@@ -707,7 +741,7 @@ static int bow_tension(void) {
  static bool magnesis_holding(void) {
      if (!g_game_version || strcmp(g_game_version, "1.9.0")) return false;
      uint64_t mgr = *(const volatile uint64_t *)(uintptr_t)0x7001e15f18ull;

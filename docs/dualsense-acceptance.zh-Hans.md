@@ -1,8 +1,8 @@
 # DualSense 有线版：实现与验收报告
 
-[总 SPEC v1.3](dualsense-spec.zh-Hans.md) · [地面与天气附录 v0.3](dualsense-terrain-weather-spec.zh-Hans.md) · [414 组软件测试明细](dualsense-matrix.csv)
+[总 SPEC v1.4](dualsense-spec.zh-Hans.md) · [地面与天气附录 v0.3](dualsense-terrain-weather-spec.zh-Hans.md) · [414 组软件测试明细](dualsense-matrix.csv)
 
-**已通过多轮有线 DualSense 实机游玩测试与全部软件回归，已部署可游玩并独立开源发布（`ddd-ms/savagewind-dualsense`）。** Windows 11、游戏 1.9.0、标准 DualSense USB（`VID_054C&PID_0CE6`，固件 `0x630`，SDL3 3.4.22）。8 个回归目标全通（含 **28 组沉浸测试**、31 个本机 RomFS 音库、14 语种 UI 零缺项），涵盖正常游玩实机调优以及即时过场/预渲染 WebM 播片/血月过场/NPC 对话四态适配。
+**已通过多轮有线 DualSense 实机游玩测试与全部软件回归，已编译就绪并独立开源发布（`ddd-ms/savagewind-dualsense`）。** Windows 11、游戏 1.9.0、标准 DualSense USB（`VID_054C&PID_0CE6`，固件 `0x630`，SDL3 3.4.22）。8 个回归目标全通（含 **29 组沉浸测试**、31 个本机 RomFS 音库、25 段神庙仪式与传送流音频包络、14 语种 UI 零缺项）。
 
 本次仅更新独立版的可执行文件和配套导入库。游戏库 ID `87d2d367e950cca8` 一致；通过 `third_party/savagewind-dualsense` 子模块编译所得产物与已部署程序逐字节一致，原版程序、玩家配置和 20 个存档文件保持未变。
 
@@ -42,6 +42,7 @@
 2. **浅水涉水 & 游泳周期性沙锤声（已实机验证通过）**：替换白噪滤波合成器为本机 `M_SceneStatic.bars` 8 段原生水声（浅水×2、中水、深水、游泳划水×2 带 220 ms 节奏限流、入水、出水），涉水与游泳均恢复自然水声。
 3. **雷雨天气雷声失真与灯带黄白跳变（已实机验证通过）**：实测 `SE_WeatherThunder1/2/3` 74–99% 能量在 350 Hz 以下，20 mm 高通小喇叭播雷必然产生风噪/失真且与远雷错位，因此彻底取消小喇叭播雷，雷声交还主音箱，手柄保留 VCM 滚雷 + 纯冷白蓝 `#DCF0FF` 550 ms 完整双闪（雷雨场景近/远落雷统一映射 `DS_GLOW_FLASH`，消除暗谷期串出黄色电击色）。
 4. **四英杰解锁判定与 5 颗白灯交互定稿（已实机验证通过）**：修复 BotW 新档默认将 `player + 0x1ccc/+0x1cd0/+0x1cd4` 初始化为 `3` 导致未通关神兽就常亮 4 颗白灯的问题，严格改为读取实时 `Clear_Remains*` / `hero_soul_*`；默认改用「四英杰能力」模式：开局仅亮中心 1 颗 `○○●○○`，蹲下潜行（`player + 0xcec & 4`）时中心灯清除 `out[43]` bit `0x20` 启用 DualSense 硬件平滑淡入淡出 1.6 s 呼吸灯（不多亮第二颗），每解锁 1 个英杰多亮 1 颗、冷却中慢速平滑呼吸闪烁；USB 500 ms 保活同步重申 RGB 与白灯。
-5. **过场动画、预渲染 WebM 播片与 NPC 对话四态适配（28/28 自动化回归通过，已部署可实机复测）**：修复原实现将 `in_event` / `dialogue` 混入 `DS_PAUSED` 导致过场内任天堂原生 `nn::hid` HD 震动被误杀、未检测预渲染播片 `g_movie_playing` 以及灯带跳菜单暗绿的问题；拆分为 `PLAY / CUTSCENE / DIALOGUE / PAUSED` 四态并分离 `native_vcm_output` 与 `world_output`，实现过场/播片期间**纯直通原生 HD 震动（`native_only`）**、扳机立即 `0x05` 卸力、小喇叭与主音箱闪避全停、RGB 影院全暗 `#000000`（血月过场 `Demo011_0` / `BloodyMoonRelief` 保留暗红呼吸）、白灯稳态不闪，NPC 对话保留天气底色。
+5. **过场动画、预渲染 WebM 播片与 NPC 对话四态适配（28/28 通过）**：修复原实现将 `in_event` / `dialogue` 混入 `DS_PAUSED` 导致过场内任天堂原生 `nn::hid` HD 震动被误杀、未检测预渲染播片 `g_movie_playing` 以及灯带跳菜单暗绿的问题；拆分为 `PLAY / CUTSCENE / DIALOGUE / PAUSED` 四态并分离 `native_vcm_output` 与 `world_output`。
+6. **初始四神庙勇导石添加道具、克服之证与传送震动/灯带（29/29 通过）**：修复 `pc_cursor = 1` 下 `input.c` 将 `pc_cursor_active()` 传入 `dualsense_frame()` 以及 `framepace_paused()` 误判过场 `AllPauseAndHide` 导致原生震动被清零的问题；从本机 RomFS 预提取 25 段勇导石（`Event_DownloadTerminal_*` / `Event_DownloadDripCatch03`）、克服之证（`Event_DungeonPriest_*`）与传送（`Event_Demo_MapWarpIn/Out` / `Event_Demo_GoddessWarpOut`）流音频的 100 Hz 真实包络驱动毫秒同步纯握把 VCM 震动（跳过过场 25 ms 平滑淡出、零小喇叭串音）与古代希卡蓝/圣金/传送青蓝灯带脉冲。
 
-已安装与子模块编译双校验程序 SHA-256：`857EC4C3D75D22FCA31C1F3E7486478B47E8432247FDAC3AD82B8661B33A09DD`（`GAMELIB_ID = 87d2d367e950cca8`）。
+最新编译校验程序 SHA-256：`376DEFD29074F4DA79C4FCDBB93D973733990E8527B02C2E8B8FA1712CEC8ECB`（`GAMELIB_ID = 87d2d367e950cca8`）。

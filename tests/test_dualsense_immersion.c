@@ -2350,6 +2350,99 @@ static void test_cutscenes_movies_and_dialogue(void) {
     puts("[PASS] 28. Cutscenes, pre-rendered movies, Blood Moon cutscene, NPC dialogue, mid-cutscene pause & native_only VCM");
 }
 
+static void test_shrine_ceremonies_and_warp(void) {
+    start_scene(DS_CLEAR);
+
+    // Prepare synthetic 48 kHz PCM envelopes:
+    //  - DS_CERE_TERM_DRIP (Guidance Stone droplet): silent 0..50 ms, bright peak 50..250 ms
+    //  - DS_CERE_PRIEST_BREAK (Shrine barrier shatter): silent 0..100 ms, strong burst 100..250 ms
+    //  - DS_CERE_WARP_IN (Fast Travel departure): swirling sustained 0..300 ms
+    static int16_t drip_pcm[48000 / 2];
+    static int16_t break_pcm[48000 / 2];
+    static int16_t warp_pcm[48000 / 2];
+    memset(drip_pcm, 0, sizeof drip_pcm);
+    memset(break_pcm, 0, sizeof break_pcm);
+    memset(warp_pcm, 0, sizeof warp_pcm);
+    for (int i = 2400; i < 12000; i++) drip_pcm[i] = (int16_t)(24000.0 * sin((double)i * 0.08));
+    for (int i = 4800; i < 14400; i++) break_pcm[i] = (int16_t)(28000.0 * sin((double)i * 0.11));
+    for (int i = 0; i < 19200; i++)    warp_pcm[i] = (int16_t)(26000.0 * sin((double)i * 0.07));
+
+    int16_t c_drip[16]  = {11, 22, 33, 44, 55, 66, 77, 88, 101, 102, 103, 104, 105, 106, 107, 108};
+    int16_t c_break[16] = {21, 32, 43, 54, 65, 76, 87, 98, 201, 202, 203, 204, 205, 206, 207, 208};
+    int16_t c_warp[16]  = {31, 42, 53, 64, 75, 86, 97, 18, 301, 302, 303, 304, 305, 306, 307, 308};
+    cere_register_coef((const uint8_t *)c_drip,  DS_CERE_TERM_DRIP);
+    cere_register_coef((const uint8_t *)c_break, DS_CERE_PRIEST_BREAK);
+    cere_register_coef((const uint8_t *)c_warp,  DS_CERE_WARP_IN);
+    assert(cere_commit_pcm16(drip_pcm,  sizeof drip_pcm  / 2, 48000, DS_CERE_TERM_DRIP));
+    assert(cere_commit_pcm16(break_pcm, sizeof break_pcm / 2, 48000, DS_CERE_PRIEST_BREAK));
+    assert(cere_commit_pcm16(warp_pcm,  sizeof warp_pcm  / 2, 48000, DS_CERE_WARP_IN));
+    assert(g_cere[DS_CERE_PRIEST_BREAK].env[0] == 0 && g_cere[DS_CERE_PRIEST_BREAK].env[15] > 200);
+
+    // 1. Guidance Stone Rune Download (Demo003_0): in_event=true -> DS_MODE_CUTSCENE
+    //    - Speaker stays 0.0 (cinema quiet), VCM follows exact droplet envelope, RGB glows Ancient Sheikah Blue (#1EA8FF)!
+    g_in_event = true;
+    g_now_ns += MS(70);
+    scene_frame(DS_CLEAR);
+    assert(mock_led_rgb[0] == 0 && mock_led_rgb[1] == 0 && mock_led_rgb[2] == 0);  // Ordinary cutscene still #000000!
+
+    dualsense_speaker_on_voice(0xAAA1ull, c_drip);
+    dualsense_speaker_on_voice(0xAAA2ull, c_drip);  // Stereo Ch 1 deduped by 600 ms cooldown -> only 1 slot!
+    int active_slots = 0;
+    for (int i = 0; i < CERE_SLOTS; i++) if (atomic_load(&g_cere_slots[i].state) == 2) active_slots++;
+    assert(active_slots == 1);
+
+    Output drip_pre = capture(1920);  // first 40 ms strictly inside 50 ms silent intro -> 0 VCM, 0 speaker
+    assert(drip_pre.spk == 0.0 && drip_pre.peak < 1e-4f);
+    Output drip_hit = capture(3600);  // 40..115 ms droplet impact -> strong VCM, 0 speaker!
+    assert(drip_hit.spk == 0.0 && drip_hit.peak > 0.35f);
+    g_now_ns += MS(100);
+    scene_frame(DS_CLEAR);
+    assert(mock_led_rgb[2] > 180 && mock_led_rgb[1] > 100 && mock_led_rgb[0] < 45);  // Ancient Sheikah Blue!
+
+    // 2. Shrine Monk Barrier Shatter / Spirit Orb (Demo033_0): silent intro -> burst -> Sacred Gold RGB -> skip fade-out!
+    cere_clear_slots();
+    g_now_ns += MS(700);
+    scene_frame(DS_CLEAR);
+    dualsense_speaker_on_voice(0xBBB1ull, c_break);
+    Output brk_pre = capture(4096);  // 0..85 ms strictly inside 100 ms silent intro -> 0 VCM
+    assert(brk_pre.spk == 0.0 && brk_pre.peak < 1e-4f);
+    Output brk_hit = capture(4096);  // 85..170 ms shatter -> strong VCM!
+    assert(brk_hit.spk == 0.0 && brk_hit.peak > 0.40f);
+    g_now_ns += MS(150);
+    scene_frame(DS_CLEAR);
+    assert(mock_led_rgb[0] > 180 && mock_led_rgb[1] > 150 && mock_led_rgb[2] < 120);  // Sacred Gold (#FFD86E)!
+
+    // Pressing '+' to skip cutscene drops the audio voice -> smooth 25 ms fade-out to exact silence!
+    dualsense_speaker_drop_voice(0xBBB1ull);
+    capture(2400);  // 50 ms > 25 ms fade -> completely silent!
+    Output after_skip = capture(2400);
+    assert(after_skip.peak < 1e-4f && after_skip.spk == 0.0);
+
+    // 3. Fast Travel Warp (Demo005_0): stereo L/R swirl VCM + Sheikah Warp Cyan (#28C8FF), cleared on loading screen!
+    g_now_ns += MS(700);
+    scene_frame(DS_CLEAR);
+    dualsense_speaker_on_voice(0xCCC1ull, c_warp);
+    Output warp_o = capture(4096);
+    assert(warp_o.spk == 0.0 && warp_o.peak > 0.30f && fabs(warp_o.left - warp_o.right) > 1e-3);
+    g_now_ns += MS(100);
+    scene_frame(DS_CLEAR);
+    assert(mock_led_rgb[2] > 180 && mock_led_rgb[1] > 140 && mock_led_rgb[0] < 60);  // Sheikah Warp Cyan!
+
+    // Entering loading screen immediately clears ceremony VCM & restores steady pause/loading state (zero replay after load!)
+    g_loading_ui = true;
+    g_now_ns += MS(70);
+    scene_frame(DS_CLEAR);
+    assert(!native_vcm_output && capture(2400).peak == 0.0f);
+    g_loading_ui = false;
+    g_in_event = false;
+    g_now_ns += MS(70);
+    scene_frame(DS_CLEAR);
+    assert(capture(2400).peak == 0.0f);
+
+    dualsense_reset();
+    puts("[PASS] 29. Shrine Guidance Stone rune download, Spirit Orb shatter/skip fade, & Fast Travel warp VCM + RGB");
+}
+
 int main(int argc, char **argv) {
     test_hid_packets();
     test_butterworth_hpf();
@@ -2379,6 +2472,7 @@ int main(int argc, char **argv) {
     test_material_layers();
     test_storm_recovery();
     test_cutscenes_movies_and_dialogue();
-    puts("ALL 28 DualSense Immersion Engine test suites PASSED!");
+    test_shrine_ceremonies_and_warp();
+    puts("ALL 29 DualSense Immersion Engine test suites PASSED!");
     return 0;
 }

@@ -147,6 +147,46 @@ enum {
 };
 
 enum {
+    DS_CERE_NONE = -1,
+    // Shrine Guidance Stone Rune Download (Demo003_0) & Sheikah Towers
+    DS_CERE_TERM_SLATE_SET = 0,
+    DS_CERE_TERM_TOUCH,
+    DS_CERE_TERM_LIGHT,
+    DS_CERE_TERM_OPEN,
+    DS_CERE_TERM_OPEN_FIRST,
+    DS_CERE_TERM_OPEN_LONG,
+    DS_CERE_TERM_ACTIVATE,
+    DS_CERE_TERM_DRIP,
+    DS_CERE_TERM_CLOSE,
+    DS_CERE_TERM_CLOSE_FIRST,
+    DS_CERE_TERM_CLOSE_END,
+    DS_CERE_MAP_PREDOWNLOAD,
+    // Shrine Clear Monk & Spirit Orb (Demo033_0)
+    DS_CERE_PRIEST_MARK,
+    DS_CERE_PRIEST_BREAK,
+    DS_CERE_PRIEST_BREAK_LARGE,
+    DS_CERE_PRIEST_PROOF,
+    DS_CERE_PRIEST_VANISH,
+    DS_CERE_PRIEST_VANISH_LARGE,
+    // Fast Travel & Shrine Warp (Demo005_0 / Demo005_1 / Demo008_4)
+    DS_CERE_WARP_DECIDE,
+    DS_CERE_WARP_IN,
+    DS_CERE_WARP_OUT,
+    DS_CERE_WARP_GODDESS,
+    DS_CERE_WARP_IN_TRIAL,
+    DS_CERE_WARP_OUT_TRIAL,
+    DS_CERE_WARP_BORDER,
+    DS_CERE_COUNT
+};
+
+enum {
+    DS_CERE_GLOW_NONE = 0,
+    DS_CERE_GLOW_SHEIKAH = 1,  // Guidance Stone rune download (#1EA8FF)
+    DS_CERE_GLOW_ORB = 2,      // Shrine Spirit Orb / barrier shatter (#FFD86E)
+    DS_CERE_GLOW_WARP = 3,     // Fast travel / shrine warp (#28C8FF)
+};
+
+enum {
     DS_SPK_TACTILE_BOW_CREAK = 1,
     DS_SPK_TACTILE_BOW_TWANG,
     DS_SPK_TACTILE_STEP_GRASS,

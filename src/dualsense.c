@@ -489,6 +489,9 @@ static _Atomic bool g_spk_hw_active;
 static _Atomic bool g_headset_fallback;
 static _Atomic bool world_output;
 static _Atomic bool native_vcm_output;
+static _Atomic bool hd_live;
+static _Atomic bool hd_focus;
+static _Atomic uint64_t alive_ns;
 static _Atomic uint32_t g_duck_epoch = 1;
 
 // Category B ADPCM coefficient hash -> clip & duck class table (populated once at RomFS load)
@@ -511,6 +514,150 @@ typedef struct {
 static SpkVoiceTrack g_spk_voices[SPK_VOICE_TRACK_MAX];
 static int g_spk_nvoices;
 static pthread_mutex_t g_spk_voice_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// ---- Real-envelope Ceremony & Fast-Travel VCM Haptics + Lightbar (Shrine Guidance Stone, Spirit Orb, Warp)
+// Zero speaker audio (respects cinema cutscene silence); tracks each stream's exact 100 Hz decoded audio envelope.
+#define CERE_COEF_MAX 96
+#define CERE_SLOTS 4
+#define CERE_ENV_HZ 100
+#define CERE_MAX_BINS 2048  // up to 20.48 s per stream
+
+typedef struct {
+    const char *rel;
+    const char *bars_name;  // non-NULL for .bars FWAV entries; NULL for standalone .bfstm streams
+    float base_hz;
+    float hi_hz;
+    float gain;
+    float swirl_hz;         // stereo pan modulation rate (Hz), 0 = centered dual-palm
+    int pitch_dir;          // +1 = rising warp departure, -1 = converging arrival, 0 = steady
+    int glow_kind;          // DS_CERE_GLOW_*
+} CereDef;
+
+static const CereDef k_cere_defs[DS_CERE_COUNT] = {
+    [DS_CERE_TERM_SLATE_SET]     = {"Sound/Resource/M_SceneStatic.bars", "Event_Pl_TmpDownloadSheikerStoneSet", 130.0f, 240.0f, 0.45f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_TERM_TOUCH]         = {"Sound/Resource/Stream/Event_DownloadTerminal_Touch01.bfstm",         NULL, 115.0f, 230.0f, 0.48f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_TERM_LIGHT]         = {"Sound/Resource/Stream/Event_DownloadTerminal_ActivateLight01.bfstm", NULL, 135.0f, 260.0f, 0.38f, 1.2f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_TERM_OPEN]          = {"Sound/Resource/Stream/Event_DownloadTerminal_Open01.bfstm",          NULL,  78.0f, 165.0f, 0.54f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_TERM_OPEN_FIRST]    = {"Sound/Resource/Stream/Event_DownloadTerminal_OpenFirst01.bfstm",     NULL,  74.0f, 160.0f, 0.56f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_TERM_OPEN_LONG]     = {"Sound/Resource/Stream/Event_DownloadTerminalOpen07.bfstm",           NULL,  82.0f, 185.0f, 0.50f, 0.9f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_TERM_ACTIVATE]      = {"Sound/Resource/Stream/Event_DownloadTerminal_ActivateSet01.bfstm",   NULL, 125.0f, 240.0f, 0.44f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_TERM_DRIP]          = {"Sound/Resource/Stream/Event_DownloadDripCatch03.bfstm",              NULL, 105.0f, 245.0f, 0.68f, 1.8f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_TERM_CLOSE]         = {"Sound/Resource/Stream/Event_DownloadTerminal_Close01.bfstm",         NULL,  72.0f, 155.0f, 0.48f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_TERM_CLOSE_FIRST]   = {"Sound/Resource/Stream/Event_DownloadTerminal_CloseFirst01.bfstm",    NULL,  72.0f, 155.0f, 0.48f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_TERM_CLOSE_END]     = {"Sound/Resource/Stream/Event_DownloadTerminal_CloseEnd01.bfstm",      NULL,  85.0f, 170.0f, 0.40f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_MAP_PREDOWNLOAD]    = {"Sound/Resource/Stream/Sys_Map_PreDownload.bfstm",                    NULL, 140.0f, 275.0f, 0.38f, 1.5f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_PRIEST_MARK]        = {"Sound/Resource/Stream/Event_DungeonPriest_MarkActive02.bfstm",       NULL, 120.0f, 245.0f, 0.44f, 0.0f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_PRIEST_BREAK]       = {"Sound/Resource/Stream/Event_DungeonPriest_Break03.bfstm",            NULL,  92.0f, 260.0f, 0.68f, 0.0f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_PRIEST_BREAK_LARGE] = {"Sound/Resource/Stream/Event_DungeonPriestLarge_Break01.bfstm",       NULL,  84.0f, 250.0f, 0.70f, 0.0f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_PRIEST_PROOF]       = {"Sound/Resource/Stream/Event_DungeonPriest_ProofOut03.bfstm",         NULL,  96.0f, 215.0f, 0.72f, 1.6f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_PRIEST_VANISH]      = {"Sound/Resource/Stream/Event_DungeonPriest_Vanish04.bfstm",           NULL, 118.0f, 235.0f, 0.36f, 1.4f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_PRIEST_VANISH_LARGE]= {"Sound/Resource/Stream/Event_DungeonPriestLarge_Vanish02.bfstm",      NULL, 115.0f, 230.0f, 0.36f, 1.4f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_WARP_DECIDE]        = {"Sound/Resource/Stream/WarpPoint_DecideToHere.bfstm",                 NULL, 130.0f, 260.0f, 0.42f, 2.0f,  1, DS_CERE_GLOW_WARP},
+    [DS_CERE_WARP_IN]            = {"Sound/Resource/Stream/Event_Demo_MapWarpIn.bfstm",                   NULL,  88.0f, 210.0f, 0.64f, 2.8f,  1, DS_CERE_GLOW_WARP},
+    [DS_CERE_WARP_OUT]           = {"Sound/Resource/Stream/Event_Demo_MapWarpOut.bfstm",                  NULL,  92.0f, 215.0f, 0.64f, 2.6f, -1, DS_CERE_GLOW_WARP},
+    [DS_CERE_WARP_GODDESS]       = {"Sound/Resource/Stream/Event_Demo_GoddessWarpOut.bfstm",              NULL,  94.0f, 220.0f, 0.60f, 2.4f, -1, DS_CERE_GLOW_WARP},
+    [DS_CERE_WARP_IN_TRIAL]      = {"Sound/Resource/Stream/Event_Demo_MapWarpIn_Endurance.bfstm",         NULL,  88.0f, 210.0f, 0.64f, 2.8f,  1, DS_CERE_GLOW_WARP},
+    [DS_CERE_WARP_OUT_TRIAL]     = {"Sound/Resource/Stream/Event_Demo_MapWarpOut_Endurance.bfstm",        NULL,  92.0f, 215.0f, 0.64f, 2.6f, -1, DS_CERE_GLOW_WARP},
+    [DS_CERE_WARP_BORDER]        = {"Sound/Resource/Stream/Event_Warpin_LightBorder.bfstm",               NULL, 108.0f, 235.0f, 0.50f, 2.2f,  0, DS_CERE_GLOW_WARP},
+};
+
+typedef struct {
+    uint8_t *env;   // 100 Hz normalized 0..255 envelope (0 = gated silent floor)
+    int nbins;
+    _Atomic bool ready;
+    _Atomic uint64_t last_ns;
+} CereData;
+
+typedef struct {
+    uint64_t hash;
+    int cere_id;
+} CereCoefEntry;
+
+typedef struct {
+    _Atomic int state;  // 0=free, 1=writing, 2=playing, 3=fading
+    uint64_t voice;
+    int cere_id;
+    uint64_t start_ns;
+    double bin_pos;
+    double phase_lo;
+    double phase_hi;
+    double pan_phase;
+    float env_slew;
+    float prev_env;
+    float fade;
+} CereSlot;
+
+static CereData g_cere[DS_CERE_COUNT];
+static CereCoefEntry g_cere_coefs[CERE_COEF_MAX];
+static _Atomic int g_cere_ncoefs;
+static CereSlot g_cere_slots[CERE_SLOTS];
+
+static void cere_clear_slots(void) {
+    for (int i = 0; i < CERE_SLOTS; i++)
+        atomic_store_explicit(&g_cere_slots[i].state, 0, memory_order_release);
+    for (int i = 0; i < DS_CERE_COUNT; i++)
+        atomic_store_explicit(&g_cere[i].last_ns, 0, memory_order_relaxed);
+}
+
+static uint64_t spk_coef_hash(const uint8_t *k);
+
+static void cere_register_coef(const uint8_t coef[32], int cere_id) {
+    if (cere_id < 0 || cere_id >= DS_CERE_COUNT) return;
+    bool zero = true;
+    for (int i = 0; i < 32; i++) if (coef[i]) { zero = false; break; }
+    if (zero) return;
+    uint64_t h = spk_coef_hash(coef);
+    int n = atomic_load_explicit(&g_cere_ncoefs, memory_order_relaxed);
+    for (int i = 0; i < n; i++) if (g_cere_coefs[i].hash == h) return;
+    if (n >= CERE_COEF_MAX) return;
+    g_cere_coefs[n].hash = h;
+    g_cere_coefs[n].cere_id = cere_id;
+    atomic_store_explicit(&g_cere_ncoefs, n + 1, memory_order_release);
+}
+
+static bool cere_commit_pcm16(const int16_t *pcm, size_t count, int rate, int cere_id) {
+    if (!pcm || !count || rate <= 0 || cere_id < 0 || cere_id >= DS_CERE_COUNT) return false;
+    int step = rate / CERE_ENV_HZ;
+    if (step < 1) step = 1;
+    int nbins = (int)((count + (size_t)step - 1) / (size_t)step);
+    if (nbins < 1) nbins = 1;
+    if (nbins > CERE_MAX_BINS) nbins = CERE_MAX_BINS;
+    float *rms = calloc((size_t)nbins, sizeof(float));
+    uint8_t *env = malloc((size_t)nbins);
+    if (!rms || !env) { free(rms); free(env); return false; }
+    float mx = 0.0f;
+    for (int b = 0; b < nbins; b++) {
+        size_t s0 = (size_t)b * (size_t)step;
+        size_t s1 = s0 + (size_t)step;
+        if (s1 > count) s1 = count;
+        double acc = 0.0;
+        for (size_t i = s0; i < s1; i++) {
+            float v = (float)pcm[i] * (1.0f / 32768.0f);
+            acc += (double)v * (double)v;
+        }
+        float r = s1 > s0 ? (float)sqrt(acc / (double)(s1 - s0)) : 0.0f;
+        rms[b] = r;
+        if (r > mx) mx = r;
+    }
+    if (mx < 1e-4f) { free(rms); free(env); return false; }
+    float floor_v = mx * 0.08f;
+    for (int b = 0; b < nbins; b++) {
+        if (rms[b] <= floor_v) {
+            env[b] = 0;
+        } else {
+            float norm = (rms[b] - floor_v) / (mx - floor_v);
+            norm = powf(fminf(1.0f, fmaxf(0.0f, norm)), 0.72f);
+            int q = (int)lroundf(norm * 255.0f);
+            env[b] = (uint8_t)(q < 1 ? 1 : q > 255 ? 255 : q);
+        }
+    }
+    free(rms);
+    free(g_cere[cere_id].env);
+    g_cere[cere_id].env = env;
+    g_cere[cere_id].nbins = nbins;
+    atomic_store_explicit(&g_cere[cere_id].ready, true, memory_order_release);
+    return true;
+}
 
 static uint64_t spk_coef_hash(const uint8_t *k) {
     uint64_t h = 0xcbf29ce484222325ull;
@@ -1329,6 +1476,177 @@ static bool load_bfstm_clip(const uint8_t *d, size_t n, int clip_id, int duck_cl
     return ok;
 }
 
+static bool load_bfstm_ceremony(const uint8_t *d, size_t n, int cere_id) {
+    if (!d || n < 0x40 || memcmp(d, "FSTM", 4)) return false;
+    bool be = (d[4] == 0xFE && d[5] == 0xFF);
+    uint16_t nsec = bars_rd16(d + 0x10, be);
+    size_t info_off = 0, info_sz = 0, data_off = 0, data_sz = 0;
+    for (uint16_t s = 0; s < nsec && s < 8; s++) {
+        size_t r = 0x14 + (size_t)s * 12;
+        if (r + 12 > n) return false;
+        uint16_t typ = bars_rd16(d + r, be);
+        size_t off = bars_rd32(d + r + 4, be), sz = bars_rd32(d + r + 8, be);
+        if (off > n || sz > n - off) return false;
+        if (typ == 0x4000) info_off = off, info_sz = sz;
+        else if (typ == 0x4002) data_off = off, data_sz = sz;
+    }
+    if (!info_off || info_sz < 0x28 || !data_off || data_sz < 0x20 ||
+        memcmp(d + info_off, "INFO", 4) || memcmp(d + data_off, "DATA", 4))
+        return false;
+    const uint8_t *body = d + info_off + 8;
+    size_t blen = info_sz - 8;
+    if (bars_rd16(body, be) != 0x4100 || bars_rd16(body + 16, be) != 0x0101) return false;
+    int32_t si_rel = bars_rd32i(body + 4, be), tab_rel = bars_rd32i(body + 20, be);
+    if (si_rel <= 0 || (size_t)si_rel + 0x38 > blen || tab_rel <= 0 || (size_t)tab_rel + 4 > blen) return false;
+    const uint8_t *si = body + si_rel;
+    uint8_t enc = si[0], nch = si[2];
+    uint32_t rate = bars_rd32(si + 0x04, be), nsamp = bars_rd32(si + 0x0C, be);
+    uint32_t nblk = bars_rd32(si + 0x10, be), blksz = bars_rd32(si + 0x14, be), blksmp = bars_rd32(si + 0x18, be);
+    uint32_t last_blksmp = bars_rd32(si + 0x20, be), sdata_rel = bars_rd32(si + 0x34, be);
+    if (enc != 2 || nch == 0 || nch > 8 || !rate || !nsamp || nsamp > rate * 25u || !nblk || !blksz) return false;
+    if (bars_rd16(si + 0x30, be) != 0x1F00) return false;
+    size_t pcm_base = data_off + 8 + sdata_rel;
+    if (pcm_base >= n) return false;
+
+    const uint8_t *tab = body + tab_rel;
+    uint32_t ch_cnt = bars_rd32(tab, be);
+    if (ch_cnt == 0 || ch_cnt > 8 || (size_t)tab_rel + 4 + (size_t)ch_cnt * 8 > blen) return false;
+    int16_t coef0[16] = {0};
+    bool have_c0 = false;
+    for (uint32_t c = 0; c < ch_cnt; c++) {
+        int32_t ci_rel = bars_rd32i(tab + 4 + (size_t)c * 8 + 4, be);
+        if (ci_rel <= 0 || (size_t)tab_rel + (size_t)ci_rel + 8 > blen) continue;
+        const uint8_t *ch = tab + ci_rel;
+        int32_t a_rel = bars_rd32i(ch + 4, be);
+        if (bars_rd16(ch, be) != 0x0300 || a_rel <= 0 ||
+            (size_t)tab_rel + (size_t)ci_rel + (size_t)a_rel + 32 > blen) continue;
+        const uint8_t *adpcm = ch + a_rel;
+        uint8_t coef_le[32];
+        for (int k = 0; k < 16; k++) {
+            uint16_t v = bars_rd16(adpcm + (size_t)k * 2, be);
+            coef_le[k * 2] = (uint8_t)(v & 0xFF);
+            coef_le[k * 2 + 1] = (uint8_t)(v >> 8);
+            if (c == 0) coef0[k] = (int16_t)v;
+        }
+        if (c == 0) have_c0 = true;
+        cere_register_coef(coef_le, cere_id);
+    }
+    if (!have_c0) return false;
+
+    int16_t *pcm16 = malloc((size_t)nsamp * sizeof(int16_t));
+    if (!pcm16) return false;
+    int h1 = 0, h2 = 0;
+    size_t out_pos = 0;
+    for (uint32_t b = 0; b < nblk && out_pos < nsamp; b++) {
+        uint32_t bsmp = (b == nblk - 1) ? last_blksmp : blksmp;
+        size_t pos = pcm_base + (size_t)b * (size_t)nch * (size_t)blksz;
+        uint32_t rem = bsmp;
+        while (rem > 0 && out_pos < nsamp && pos + 8 <= n) {
+            const uint8_t *fr = d + pos;
+            int scale = 1 << (fr[0] & 0xF);
+            int ci = (fr[0] >> 4) & 7;
+            int c1 = coef0[ci * 2], c2 = coef0[ci * 2 + 1];
+            uint32_t take = rem < 14 ? rem : 14;
+            for (uint32_t j = 0; j < take && out_pos < nsamp; j++) {
+                int nib = (j & 1) ? (fr[1 + j / 2] & 0xF) : (fr[1 + j / 2] >> 4);
+                if (nib >= 8) nib -= 16;
+                int s = (((nib * scale) << 11) + 1024 + c1 * h1 + c2 * h2) >> 11;
+                if (s > 32767) s = 32767;
+                else if (s < -32768) s = -32768;
+                h2 = h1;
+                h1 = s;
+                pcm16[out_pos++] = (int16_t)s;
+            }
+            rem -= take;
+            pos += 8;
+        }
+    }
+    bool ok = out_pos > 0 && cere_commit_pcm16(pcm16, out_pos, (int)rate, cere_id);
+    free(pcm16);
+    return ok;
+}
+
+static bool load_bars_ceremony(const uint8_t *b, size_t n, const char *name, int cere_id) {
+    if (!b || n < 16 || memcmp(b, "BARS", 4)) return false;
+    bool be = (b[8] == 0xFE && b[9] == 0xFF);
+    uint32_t cnt = bars_rd32(b + 12, be);
+    size_t pairs = 16 + (size_t)cnt * 4;
+    if (pairs + (size_t)cnt * 8 > n) return false;
+    for (uint32_t i = 0; i < cnt; i++) {
+        size_t amta = bars_rd32(b + pairs + (size_t)i * 8, be);
+        size_t audio = bars_rd32(b + pairs + (size_t)i * 8 + 4, be);
+        if (amta + 0x1C > n || memcmp(b + amta, "AMTA", 4)) continue;
+        bool abe = (b[amta + 4] == 0xFE && b[amta + 5] == 0xFF);
+        size_t strg = amta + bars_rd32(b + amta + 0x18, abe);
+        if (strg + 8 > n || memcmp(b + strg, "STRG", 4)) continue;
+        size_t slen = bars_rd32(b + strg + 4, abe);
+        if (strg + 8 + slen > n || !slen) continue;
+        size_t nlen = strlen(name);
+        if (nlen >= slen || memcmp(b + strg + 8, name, nlen) || b[strg + 8 + nlen] != 0) continue;
+        if (audio == 0xFFFFFFFFu || audio + 0x20 > n || memcmp(b + audio, "FWAV", 4)) return false;
+        bool wbe = (b[audio + 4] == 0xFE && b[audio + 5] == 0xFF);
+        uint16_t nsec = bars_rd16(b + audio + 0x10, wbe);
+        for (uint16_t s = 0; s < nsec && s < 8 && audio + 0x14 + (size_t)(s + 1) * 12 <= n; s++) {
+            size_t ref = audio + 0x14 + (size_t)s * 12;
+            if (bars_rd16(b + ref, wbe) != 0x7000) continue;
+            size_t io = audio + bars_rd32(b + ref + 4, wbe), isz = bars_rd32(b + ref + 8, wbe);
+            if (io + isz > n || isz < 0x20 || memcmp(b + io, "INFO", 4) || b[io + 8] != 2) break;
+            uint32_t nch = bars_rd32(b + io + 0x1C, wbe);
+            for (uint32_t c = 0; c < nch && c < 8 && 0x20 + (size_t)(c + 1) * 8 <= isz; c++) {
+                int32_t rel = bars_rd32i(b + io + 0x20 + (size_t)c * 8 + 4, wbe);
+                if (rel < 0 || 0x1C + (size_t)rel + 16 > isz) continue;
+                const uint8_t *ci = b + io + 0x1C + rel;
+                int32_t a = bars_rd32i(ci + 12, wbe);
+                if (a <= 0 || 0x1C + (size_t)rel + (size_t)a + 32 > isz) continue;
+                uint8_t coef[32];
+                for (int k = 0; k < 16; k++) {
+                    uint16_t v = bars_rd16(ci + a + (size_t)k * 2, wbe);
+                    coef[k * 2] = (uint8_t)(v & 0xFF);
+                    coef[k * 2 + 1] = (uint8_t)(v >> 8);
+                }
+                cere_register_coef(coef, cere_id);
+            }
+            break;
+        }
+        int rate = 0;
+        size_t count = 0;
+        int16_t *pcm16 = ach_bars_sound(b, n, name, &rate, &count);
+        if (!pcm16 || !count || rate <= 0) { free(pcm16); return false; }
+        bool ok = cere_commit_pcm16(pcm16, count, rate, cere_id);
+        free(pcm16);
+        return ok;
+    }
+    return false;
+}
+
+static void load_ceremony_envelopes(const char *romfs_dir) {
+    int ok = 0;
+    uint8_t *scene_buf = NULL;
+    size_t scene_sz = 0;
+    {
+        char path[1200];
+        snprintf(path, sizeof path, "%s/Sound/Resource/M_SceneStatic.bars", romfs_dir);
+        scene_buf = gf_load(path, 64u << 20, &scene_sz);
+    }
+    for (int id = 0; id < DS_CERE_COUNT; id++) {
+        if (k_cere_defs[id].bars_name) {
+            if (scene_buf && load_bars_ceremony(scene_buf, scene_sz, k_cere_defs[id].bars_name, id)) ok++;
+        } else {
+            char path[1200];
+            snprintf(path, sizeof path, "%s/%s", romfs_dir, k_cere_defs[id].rel);
+            size_t sz = 0;
+            uint8_t *buf = gf_load(path, 8u << 20, &sz);
+            if (buf) {
+                if (load_bfstm_ceremony(buf, sz, id)) ok++;
+                free(buf);
+            }
+        }
+    }
+    free(scene_buf);
+    LOG("[dualsense] ceremony/warp haptic envelopes: %d/%d ready, %d ADPCM voice keys\n",
+        ok, DS_CERE_COUNT, atomic_load_explicit(&g_cere_ncoefs, memory_order_acquire));
+}
+
 void dualsense_speaker_load_clips(const char *romfs_dir) {
     static _Atomic bool loaded;
     if (!romfs_dir || atomic_exchange(&loaded, true)) return;
@@ -1433,16 +1751,58 @@ void dualsense_speaker_load_clips(const char *romfs_dir) {
     }
     LOG("[dualsense] speaker clips pre-decoded: %d/%zu (48 kHz mono), %d ADPCM voice keys\n",
         ok, sizeof k_clips / sizeof *k_clips + 2u, atomic_load_explicit(&g_spk_ncoefs, memory_order_acquire));
+    load_ceremony_envelopes(romfs_dir);
 }
 #else
 void dualsense_speaker_load_clips(const char *romfs_dir) { (void)romfs_dir; }
 #endif
 
+static void cere_start(uint64_t voice, int cere_id, uint64_t now) {
+    if (cere_id < 0 || cere_id >= DS_CERE_COUNT ||
+        !atomic_load_explicit(&g_cere[cere_id].ready, memory_order_acquire))
+        return;
+    // Stereo streams acquire L+R voices in the same frame; 600 ms cooldown ensures exactly ONE ceremony track starts.
+    if (!claim_cue(&g_cere[cere_id].last_ns, now, MS(600))) return;
+    for (int i = 0; i < CERE_SLOTS; i++) {
+        int exp = 0;
+        if (atomic_compare_exchange_strong(&g_cere_slots[i].state, &exp, 1)) {
+            g_cere_slots[i].voice = voice;
+            g_cere_slots[i].cere_id = cere_id;
+            g_cere_slots[i].start_ns = now;
+            g_cere_slots[i].bin_pos = 0.0;
+            g_cere_slots[i].phase_lo = 0.0;
+            g_cere_slots[i].phase_hi = 0.0;
+            g_cere_slots[i].pan_phase = 0.0;
+            g_cere_slots[i].env_slew = 0.0f;
+            g_cere_slots[i].prev_env = 0.0f;
+            g_cere_slots[i].fade = 1.0f;
+            atomic_store_explicit(&g_cere_slots[i].state, 2, memory_order_release);
+            if (ds_log())
+                LOG("[dualsense] ceremony/warp haptic start: id=%d (%d bins)\n", cere_id, g_cere[cere_id].nbins);
+            return;
+        }
+    }
+}
+
 void dualsense_speaker_on_voice(uint64_t voice, const int16_t *coefs) {
+    uint64_t h = 0;
+    if (coefs) h = spk_coef_hash((const uint8_t *)coefs);
+
+    // Check Shrine Guidance Stone / Monk Spirit Orb / Fast-Travel Warp ceremony streams first (active in cutscenes!).
+    int nc = atomic_load_explicit(&g_cere_ncoefs, memory_order_acquire);
+    if (h && nc > 0) {
+        for (int i = 0; i < nc; i++) {
+            if (g_cere_coefs[i].hash == h) {
+                if (hd_focus && (g_settings.dualsense_ambient_haptics || g_settings.dualsense_lightbar != DS_LIGHTBAR_OFF))
+                    cere_start(voice, g_cere_coefs[i].cere_id, plat_now_ns());
+                break;
+            }
+        }
+    }
+
     int n = atomic_load_explicit(&g_spk_ncoefs, memory_order_acquire);
     int duck = DS_DUCK_NONE, clip = -1;
-    if (coefs && n > 0) {
-        uint64_t h = spk_coef_hash((const uint8_t *)coefs);
+    if (h && n > 0) {
         for (int i = 0; i < n; i++) {
             if (g_spk_coefs[i].hash == h) {
                 duck = g_spk_coefs[i].duck_class;
@@ -1489,6 +1849,13 @@ void dualsense_speaker_on_voice(uint64_t voice, const int16_t *coefs) {
 }
 
 void dualsense_speaker_drop_voice(uint64_t voice) {
+    for (int i = 0; i < CERE_SLOTS; i++) {
+        if (atomic_load_explicit(&g_cere_slots[i].state, memory_order_acquire) == 2 &&
+            g_cere_slots[i].voice == voice) {
+            int exp = 2;
+            atomic_compare_exchange_strong(&g_cere_slots[i].state, &exp, 3);  // smooth 25 ms fade-out on skip/end
+        }
+    }
     pthread_mutex_lock(&g_spk_voice_lock);
     for (int i = 0; i < g_spk_nvoices; i++) {
         if (g_spk_voices[i].voice == voice) {
@@ -1592,13 +1959,115 @@ typedef struct {
 static Actuator act[2];
 static float vcm_duck_gain = 1.0f;
 static _Atomic unsigned vcm_epoch;
-static _Atomic bool hd_live;
-static _Atomic bool hd_focus;
-static _Atomic uint64_t alive_ns;
 
 static void reset_actuators(void) {
     memset(act, 0, sizeof act);
     vcm_duck_gain = 1.0f;
+}
+
+static void render_ceremony_vcm(float *fx_l, float *fx_r, int n, double rate, float gain) {
+    if (!g_settings.dualsense_ambient_haptics || gain <= 1e-4f) return;
+    double bin_step = (double)CERE_ENV_HZ / rate;
+    float k_env = 1.0f - expf(-1.0f / (float)(rate * 0.012));  // smooth 12 ms envelope interpolation
+    float fade_step = 1.0f / (float)(rate * 0.025);            // clean 25 ms skip fade-out
+    for (int s = 0; s < CERE_SLOTS; s++) {
+        CereSlot *sl = &g_cere_slots[s];
+        int st = atomic_load_explicit(&sl->state, memory_order_acquire);
+        if (st != 2 && st != 3) continue;
+        int id = sl->cere_id;
+        if (id < 0 || id >= DS_CERE_COUNT || !atomic_load_explicit(&g_cere[id].ready, memory_order_acquire)) {
+            atomic_store_explicit(&sl->state, 0, memory_order_release);
+            continue;
+        }
+        const CereDef *def = &k_cere_defs[id];
+        const uint8_t *env_tab = g_cere[id].env;
+        int nbins = g_cere[id].nbins;
+        bool done = false;
+        for (int i = 0; i < n; i++) {
+            int b0 = (int)sl->bin_pos;
+            if (b0 >= nbins) {
+                done = true;
+                break;
+            }
+            int b1 = b0 + 1 < nbins ? b0 + 1 : b0;
+            float frac = (float)(sl->bin_pos - (double)b0);
+            float raw_env = ((float)env_tab[b0] * (1.0f - frac) + (float)env_tab[b1] * frac) * (1.0f / 255.0f);
+            sl->bin_pos += bin_step;
+            if (st == 3) {
+                sl->fade -= fade_step;
+                if (sl->fade <= 0.0f) {
+                    sl->fade = 0.0f;
+                    done = true;
+                    break;
+                }
+            }
+            sl->env_slew += (raw_env - sl->env_slew) * k_env;
+            float e = sl->env_slew * sl->fade;
+            float rise = fmaxf(0.0f, e - sl->prev_env) * 6.0f;
+            if (rise > 1.0f) rise = 1.0f;
+            sl->prev_env = e;
+            if (e < 1e-4f) continue;
+
+            float prog = nbins > 1 ? (float)b0 / (float)(nbins - 1) : 0.0f;
+            float pitch_mul = def->pitch_dir > 0 ? (0.88f + 0.34f * prog)
+                            : def->pitch_dir < 0 ? (1.22f - 0.32f * prog) : 1.0f;
+            double f_lo = (double)def->base_hz * (double)pitch_mul;
+            double f_hi = (double)def->hi_hz * (double)pitch_mul;
+            sl->phase_lo += TAU * f_lo / rate;
+            if (sl->phase_lo >= TAU) sl->phase_lo -= TAU;
+            sl->phase_hi += TAU * f_hi / rate;
+            if (sl->phase_hi >= TAU) sl->phase_hi -= TAU;
+            float sig = (0.76f * (float)sin(sl->phase_lo) + (0.24f + 0.28f * rise) * (float)sin(sl->phase_hi));
+            float amp = gain * def->gain * e;
+            float gl = 1.0f, gr = 1.0f;
+            if (def->swirl_hz > 0.0f) {
+                sl->pan_phase += TAU * (double)def->swirl_hz / rate;
+                if (sl->pan_phase >= TAU) sl->pan_phase -= TAU;
+                float p = (float)sin(sl->pan_phase);
+                gl = 0.72f + 0.28f * p;
+                gr = 0.72f - 0.28f * p;
+            }
+            fx_l[i] += amp * gl * sig;
+            fx_r[i] += amp * gr * sig;
+        }
+        if (done) atomic_store_explicit(&sl->state, 0, memory_order_release);
+    }
+}
+
+static bool cere_lightbar_sample(uint64_t now, uint8_t out_rgb[3], float *out_alpha) {
+    float best_level = 0.0f;
+    int best_glow = DS_CERE_GLOW_NONE;
+    for (int s = 0; s < CERE_SLOTS; s++) {
+        CereSlot *sl = &g_cere_slots[s];
+        int st = atomic_load_explicit(&sl->state, memory_order_acquire);
+        if (st != 2) continue;
+        int id = sl->cere_id;
+        if (id < 0 || id >= DS_CERE_COUNT || !atomic_load_explicit(&g_cere[id].ready, memory_order_acquire)) continue;
+        int glow = k_cere_defs[id].glow_kind;
+        if (glow == DS_CERE_GLOW_NONE) continue;
+        uint64_t age_ns = now >= sl->start_ns ? now - sl->start_ns : 0;
+        int bin = (int)(age_ns / MS(10));
+        int nbins = g_cere[id].nbins;
+        if (bin < 0 || bin >= nbins) continue;
+        float e = (float)g_cere[id].env[bin] * (1.0f / 255.0f);
+        float win = 1.0f;
+        if (bin < 8) win = (float)(bin + 1) / 8.0f;
+        if (nbins - bin < 15) win *= (float)(nbins - bin) / 15.0f;
+        float level = (0.20f + 0.80f * e) * win;
+        if (level > best_level) {
+            best_level = level;
+            best_glow = glow;
+        }
+    }
+    if (best_glow == DS_CERE_GLOW_NONE || best_level < 0.02f) return false;
+    static const uint8_t k_col[][3] = {
+        [DS_CERE_GLOW_SHEIKAH] = { 30, 168, 255},  // Ancient Sheikah Blue (#1EA8FF)
+        [DS_CERE_GLOW_ORB]     = {255, 216, 110},  // Sacred Spirit Orb Gold (#FFD86E)
+        [DS_CERE_GLOW_WARP]    = { 40, 200, 255},  // Sheikah Warp Cyan (#28C8FF)
+    };
+    for (int c = 0; c < 3; c++) out_rgb[c] = (uint8_t)lroundf((float)k_col[best_glow][c] * best_level);
+    if (out_alpha) *out_alpha = best_level;
+    return true;
 }
 
 static void synth_vcm(float *l, float *r, int n, double rate) {
@@ -1649,6 +2118,7 @@ static void synth_vcm(float *l, float *r, int n, double rate) {
     memset(fx_l, 0, sizeof(float) * (size_t)n);
     memset(fx_r, 0, sizeof(float) * (size_t)n);
     dualsense_fx_render(fx_l, fx_r, n, rate, gain);
+    if (native) render_ceremony_vcm(fx_l, fx_r, n, rate, gain);
     ds_vcm_duck_mix(l, r, nat_l, nat_r, fx_l, fx_r, n, rate, native_amp, &vcm_duck_gain);
 }
 
@@ -3042,6 +3512,20 @@ static void hid_state_update(SDL_Gamepad *pad, bool focused, int bow_tension_hin
         bool in_combat = rt_in_combat() || within_ns(now, cbt, MS(4000));
         ds_lightbar_compute_mode(cur_rgb, g_settings.dualsense_lightbar, mode, ambient, in_combat, bm,
                                  cur_q, max_q, gts, gstr, now);
+        if (g_settings.dualsense_lightbar == DS_LIGHTBAR_DYNAMIC && mode != DS_MODE_PAUSED && !bm) {
+            uint8_t crgb[3];
+            float calpha = 0.0f;
+            if (cere_lightbar_sample(now, crgb, &calpha)) {
+                if (mode == DS_MODE_CUTSCENE) {
+                    memcpy(cur_rgb, crgb, 3);
+                } else {
+                    for (int i = 0; i < 3; i++) {
+                        int v = (int)lroundf((float)cur_rgb[i] * (1.0f - calpha) + (float)crgb[i]);
+                        cur_rgb[i] = (uint8_t)(v > 255 ? 255 : v);
+                    }
+                }
+            }
+        }
     }
     bool loading = framepace_loading_ui();
     bool in_menu = (mode == DS_MODE_PAUSED);
@@ -3191,14 +3675,18 @@ void dualsense_frame(bool menu) {
     bool loading = framepace_loading_ui();
     bool dialogue = framepace_dialogue_ui();
     bool in_event = framepace_in_event();
-    bool paused = framepace_paused();
     bool movie = framepace_movie_playing();
     bool bm_event = framepace_blood_moon_event();
-    bool menu_ui = false, title_ui = false;
+    bool menu_ui = false, title_ui = false, paused = false;
     DsWeather w = DS_UNKNOWN_WEATHER;
 #ifdef SW_RUNTIME
     menu_ui = framepace_menu_ui();
     title_ui = framepace_title_ui();
+    // Do NOT use framepace_paused() (PAUSE_STATE != 0) during cutscenes: shrine/story cutscenes such as
+    // Demo003_0 (AllPauseAndHide) set non-zero pause bits while playing. Outside events, quick wheel (state 4) pauses.
+    paused = menu_ui || title_ui || (!in_event && !movie && framepace_quick_ui());
+#else
+    paused = framepace_paused();
 #endif
     DsSessionMode mode = ds_resolve_session_mode(menu || menu_ui, loading, paused, title_ui, false,
                                                  true, movie, in_event, dialogue);
@@ -3247,6 +3735,7 @@ RT_ON_RESET(dualsense_reset) {
 
     bump_duck_state(false, false, g_settings.dualsense_speaker_mode);
     spk_clear_slots();
+    cere_clear_slots();
 
     if (tpad) {
         DsHidPacketSpec off = release_outputs();
@@ -3350,6 +3839,7 @@ bool dualsense_update(SDL_Gamepad *pad, bool focused, int bow_tension_hint) {
     bool playing = active_session && mode == DS_MODE_PLAY;
     if (native_vcm_output && !allow_native) {
         vibration_clear();
+        cere_clear_slots();
         atomic_fetch_add_explicit(&vcm_epoch, 1, memory_order_release);
     }
     if (world_output && !playing) {
@@ -3374,6 +3864,7 @@ void dualsense_pad_closed(SDL_Gamepad *gone) {
         native_vcm_output = false;
         world_output = false;
         vibration_clear();
+        cere_clear_slots();
         dualsense_fx_enable(false, false);
         dualsense_fx_set_scene(DS_PAUSED);
         tpulled[0] = tpulled[1] = false;
