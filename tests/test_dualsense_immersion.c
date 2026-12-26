@@ -2257,15 +2257,14 @@ static void test_cutscenes_movies_and_dialogue(void) {
     assert(dualsense_speaker_duck_for(DS_SPEAKER_FOCUSED, atomic_load(&g_spk_hw_active), false, DS_DUCK_CATB) == 1.0f);
     assert(mock_led_rgb[0] == 0 && mock_led_rgb[1] == 0 && mock_led_rgb[2] == 0);  // Cinema blackout #000000!
 
-    // Fire footsteps, rain, thunder, chest open during cutscene: speaker MUST stay 0.0, native HD Rumble MUST play!
+    // Fire footsteps, rain, thunder during cutscene: speaker MUST stay 0.0, native HD Rumble MUST play!
     sound_event("EV_HeavyRain", .05f);
     sound_event("Mt_Stone_Pl_MoveNormal_HeelR", .15f);
     sound_event("SE_WeatherThunder", .65f);
-    sound_event("TboxFieldStone_Open", .20f);
     Output cut_native = capture(2400);
     assert(cut_native.spk == 0.0 && cut_native.peak > 0.50f);
 
-    // Zero native rumble during cutscene -> BOTH speaker and VCM must be 0.0 (pure native_only, zero extended FX!)
+    // Zero native rumble during cutscene -> BOTH speaker and VCM must be 0.0 for footsteps/rain/thunder!
     vibration_clear();
     capture(2400);  // let 2 ms native actuator envelope settle to 0
     sound_event("Mt_Stone_Pl_MoveNormal_HeelL", .20f);
@@ -2443,6 +2442,107 @@ static void test_shrine_ceremonies_and_warp(void) {
     puts("[PASS] 29. Shrine Guidance Stone rune download, Spirit Orb shatter/skip fade, & Fast Travel warp VCM + RGB");
 }
 
+static void test_systemic_event_and_movie_regressions(void) {
+    // 1. Mini-events that run inside BotW's EventMgr (in_event=true: chest open/kick, cooking pot, Korok,
+    //    Fairy/Mipha resurrection, heart refill, quest clear) MUST produce pure VCM haptics (peak > 0, spk == 0.0)
+    //    instead of being silently dropped as DS_PAUSED, while footsteps/rain/thunder stay 100% blocked!
+    start_scene(DS_RAIN);
+    g_in_event = true;
+    g_now_ns += MS(70);
+    scene_frame(DS_RAIN);
+    assert(native_vcm_output && !world_output);
+    assert(dualsense_fx_weather(g_now_ns) == DS_CUTSCENE);
+
+    static const char *const mini_events[] = {
+        "TboxFieldStone_Open", "TboxFieldMetal_Kicked", "SE_Pot_Jump",
+        "FindKorog_Solve", "Fairy_Resurrection", "Pl_KagoHeel", "SE_S_HP_GAUGE_UP",
+    };
+    for (size_t i = 0; i < sizeof mini_events / sizeof *mini_events; i++) {
+        g_now_ns += MS(80);
+        scene_frame(DS_RAIN);
+        sound_event(mini_events[i], .18f);
+        Output mo = capture(2400);
+        assert(mo.spk == 0.0 && mo.peak > 0.05f);  // Pure VCM haptic live, ZERO speaker leak!
+    }
+    // Drain slots, then verify non-allowlisted world cues (steps, rain, thunder, guard) stay strictly 0 during in_event!
+    g_paused = true;
+    g_now_ns += MS(70);
+    scene_frame(DS_RAIN);
+    assert(!native_vcm_output && capture(2400).peak == 0.0f);
+    g_paused = false;
+    g_now_ns += MS(70);
+    scene_frame(DS_RAIN);
+    sound_event("Mt_Stone_Pl_MoveNormal_HeelR", .20f);
+    sound_event("EV_HeavyRain", .05f);
+    sound_event("SE_WeatherThunder", .75f);
+    sound_event("Guard_", .20f);
+    Output blocked_o = capture(2400);
+    assert(blocked_o.spk == 0.0 && blocked_o.peak < 1e-4f);
+
+    // Real pause menu MUST still kill mini-events immediately!
+    g_paused = true;
+    g_now_ns += MS(70);
+    scene_frame(DS_RAIN);
+    sound_event("TboxFieldStone_Open", .20f);
+    assert(capture(2400).peak == 0.0f);
+    g_paused = false;
+    g_in_event = false;
+
+    // 2. Pre-rendered WebM/MP4 movie > 500 ms VFR stall regression:
+    //    3D rt_vfr_update() pauses while FFmpeg decodes WebM memories (>500 ms without dualsense_frame()!).
+    //    dualsense_update() MUST stay in DS_MODE_CUTSCENE (#000000 cinema blackout + native_vcm_output == true),
+    //    NEVER dropping to DS_MODE_PAUSED (menu dark green #084614) or wiping native movie HD rumble!
+    start_scene(DS_CLEAR);
+    g_movie_playing_ui = true;
+    g_vib[0] = (VibrationValue){.low_amplitude = 0.70f, .low_frequency = 115.0f, .high_amplitude = 0.0f, .high_frequency = 320.0f};
+    g_vib[1] = g_vib[0];
+    g_now_ns += MS(70);
+    scene_frame(DS_CLEAR);
+    assert(native_vcm_output && mock_led_rgb[0] == 0 && mock_led_rgb[1] == 0 && mock_led_rgb[2] == 0);
+
+    // Advance 1,500 ms (> 500 ms play_ns watchdog) calling ONLY dualsense_update() — ZERO dualsense_frame() calls!
+    g_now_ns += MS(1500);
+    dualsense_update(scene_pad, true, TENSION_NONE);
+    hid_flush();
+    assert(native_vcm_output && !world_output);
+    assert(mock_led_rgb[0] == 0 && mock_led_rgb[1] == 0 && mock_led_rgb[2] == 0);  // Still cinema black, NOT #084614!
+    Output movie_late = capture(2400);
+    assert(movie_late.spk == 0.0 && movie_late.peak > 0.45f);  // Native movie rumble STILL alive past 500 ms!
+
+    // Loading screen during/after movie still cleanly enters PAUSED and zeroes native rumble!
+    g_loading_ui = true;
+    g_now_ns += MS(70);
+    dualsense_update(scene_pad, true, TENSION_NONE);
+    hid_flush();
+    assert(!native_vcm_output && capture(2400).peak == 0.0f);
+    g_loading_ui = false;
+    g_movie_playing_ui = false;
+    vibration_clear();
+
+    // 3. Additional milestone ceremony streams (Goddess Statue / Master Sword / Tower) follow same 100 Hz envelope path
+    start_scene(DS_CLEAR);
+    static int16_t ms_pcm[48000 / 2];
+    memset(ms_pcm, 0, sizeof ms_pcm);
+    for (int i = 2400; i < 16800; i++) ms_pcm[i] = (int16_t)(26000.0 * sin((double)i * 0.09));
+    int16_t c_ms[16] = {41, 52, 63, 74, 85, 96, 17, 28, 401, 402, 403, 404, 405, 406, 407, 408};
+    cere_register_coef((const uint8_t *)c_ms, DS_CERE_MS_ENERGY);
+    assert(cere_commit_pcm16(ms_pcm, sizeof ms_pcm / 2, 48000, DS_CERE_MS_ENERGY));
+    g_in_event = true;
+    g_now_ns += MS(70);
+    scene_frame(DS_CLEAR);
+    dualsense_speaker_on_voice(0xDDD1ull, c_ms);
+    assert(capture(1920).peak < 1e-4f);  // silent 0..40 ms
+    Output ms_o = capture(3600);
+    assert(ms_o.spk == 0.0 && ms_o.peak > 0.35f);
+    g_now_ns += MS(100);
+    scene_frame(DS_CLEAR);
+    assert(mock_led_rgb[0] > 180 && mock_led_rgb[1] > 140);  // Sacred Gold glow during Master Sword pull!
+    g_in_event = false;
+
+    dualsense_reset();
+    puts("[PASS] 30. Systemic regressions: in-event mini-events (chest/cook/Korok/Mipha), WebM >500ms stall, & milestone envelopes");
+}
+
 int main(int argc, char **argv) {
     test_hid_packets();
     test_butterworth_hpf();
@@ -2473,6 +2573,7 @@ int main(int argc, char **argv) {
     test_storm_recovery();
     test_cutscenes_movies_and_dialogue();
     test_shrine_ceremonies_and_warp();
-    puts("ALL 29 DualSense Immersion Engine test suites PASSED!");
+    test_systemic_event_and_movie_regressions();
+    puts("ALL 30 DualSense Immersion Engine test suites PASSED!");
     return 0;
 }

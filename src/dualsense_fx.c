@@ -859,8 +859,24 @@ void dualsense_fx_enable(bool on, bool hd) {
         atomic_fetch_add(&fx_epoch, 1);
 }
 
+static bool cutscene_mini_event_fx(uint8_t fx) {
+    switch (fx) {
+    case FX_CHEST_OPEN: case FX_CHEST_KICK:
+    case FX_COOK_START: case FX_COOK_HOP: case FX_COOKING:
+    case FX_KOROK: case FX_KOROK_SEED:
+    case FX_ITEM_GET: case FX_FAIRY: case FX_MIPHA:
+    case FX_HEART_UP: case FX_CHALLENGE:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void dualsense_fx_set_scene(DsWeather scene) {
-    if (atomic_exchange(&fx_scene, scene) != DS_PAUSED && scene == DS_PAUSED) {
+    DsWeather prev = atomic_exchange(&fx_scene, scene);
+    bool entering_paused = (prev != DS_PAUSED && scene == DS_PAUSED);
+    bool entering_cutscene = (prev != DS_PAUSED && prev != DS_CUTSCENE && scene == DS_CUTSCENE);
+    if (entering_paused || entering_cutscene) {
         atomic_fetch_add(&fx_epoch, 1);
         for (int i = 0; i < SUS_COUNT; i++) sus_seen[i] = 0;
         g_last_step_ns = 0;
@@ -894,7 +910,7 @@ float ds_snow_gust(DsWeather weather, uint64_t now) {
 
 bool dualsense_fx_slowmo_active(void) {
     uint64_t seen = atomic_load_explicit(&sus_seen[SUS_SLOWMO], memory_order_relaxed);
-    return fx_scene != DS_PAUSED && within_ns(plat_now_ns(), seen, 350000000ull);
+    return fx_scene != DS_PAUSED && fx_scene != DS_CUTSCENE && within_ns(plat_now_ns(), seen, 350000000ull);
 }
 
 // ---- where a sound is, from the game's own mix
@@ -1400,6 +1416,8 @@ static void effect(const Snd *snd, const uint8_t *wb, const int16_t *coefs, Mix 
     uint64_t now = plat_now_ns();
     DsWeather scene = dualsense_fx_weather(now);
     if (scene == DS_PAUSED && (snd->fx < FX_UI_CURSOR || snd->fx > FX_UI_DISCARD) && fx_on) return;
+    bool in_cut = (scene == DS_CUTSCENE);
+    if (in_cut && !cutscene_mini_event_fx(snd->fx) && fx_on) return;
     if (snd->fx == FX_HEART && !dualsense_heart_alert_allowed()) return;
     if (snd->fx == FX_THUNDER) {
         if (within_ns(now, last_thunder, 120000000ull)) return;
@@ -1418,9 +1436,9 @@ static void effect(const Snd *snd, const uint8_t *wb, const int16_t *coefs, Mix 
         if (snd->fx == FX_LIGHTNING_FAR && lvl > 0.45f) lvl = 0.45f;
         if (snd->fx == FX_LIGHTNING_NEAR) last_thunder = now;
     }
-    if (ev && fx_on && snd->fx != FX_DARUK_HIT) dualsense_trigger_event(ev, arg);
+    if (!in_cut && ev && fx_on && snd->fx != FX_DARUK_HIT) dualsense_trigger_event(ev, arg);
     if (snd->fx == FX_GUARD && fx_on && dualsense_recent_parry(now)) return;
-    if (glow && fx_on) {
+    if (!in_cut && glow && fx_on) {
         if (glow == DS_GLOW_FLASH) {
             if (!within_ns(now, last_flash_ns, 550000000ull)) {
                 last_flash_ns = now;
@@ -1430,11 +1448,11 @@ static void effect(const Snd *snd, const uint8_t *wb, const int16_t *coefs, Mix 
             dualsense_glow(glow, lvl > 1 ? 1 : lvl);
         }
     }
-    if (fx_on && (snd->fx == FX_BOW_RELEASE || snd->fx == FX_ARROW_ELEMENT)) {
+    if (!in_cut && fx_on && (snd->fx == FX_BOW_RELEASE || snd->fx == FX_ARROW_ELEMENT)) {
         dualsense_fx_bow_release();
         return;
     }
-    if (fx_on) speaker_cue_for(snd, lvl);
+    if (!in_cut && fx_on) speaker_cue_for(snd, lvl);
     if (is_step(snd) || is_landing(snd) || snd->fx == FX_WADE)
         dualsense_fx_note_step(plat_now_ns());
     if (!fx_haptics_on && fx_log() < 3) return;
@@ -1507,7 +1525,7 @@ void dualsense_fx_impact(float amp, int side, float tone, float tau_ms) {
 }
 
 void dualsense_fx_bow_release(void) {
-    if (!fx_on || fx_scene == DS_PAUSED) return;
+    if (!fx_on || fx_scene == DS_PAUSED || fx_scene == DS_CUTSCENE) return;
     uint64_t now = plat_now_ns();
     uint64_t prev = atomic_load_explicit(&last_bow_recoil_ns, memory_order_relaxed);
     if (within_ns(now, prev, 120000000ull) ||
@@ -1699,6 +1717,7 @@ void dualsense_fx_sounds(uint64_t list) {
     for (int k = 0; k < SUS_COUNT; k++) {
         if (!sus_snd[k]) continue;
         if (fx_on && fx_scene == DS_PAUSED) continue;
+        if (fx_on && fx_scene == DS_CUTSCENE && k != SUS_COOK) continue;
         float lvl = mix_level(sus_mix[k], sus_snd[k]->nch, MIX_REF_LOOP), sl, sr;
         if (lvl <= 0) continue;
         mix_sides(sus_mix[k], sus_snd[k]->nch, &sl, &sr);
@@ -1710,7 +1729,7 @@ void dualsense_fx_sounds(uint64_t list) {
             LOG("[dualsense] loop: %s (%s), mix %.3f/%.3f: level %.2f, sides %.2f/%.2f\n", rc->name,
                 names + sus_snd[k]->name, sus_mix[k].l, sus_mix[k].r, lvl, sl, sr);
         atomic_store_explicit(&sus_seen[k], t, memory_order_relaxed);
-        if (fx_scene == DS_PAUSED) continue;
+        if (fx_scene == DS_PAUSED || fx_scene == DS_CUTSCENE) continue;
         if (rc->trig && fx_on) dualsense_trigger_event(rc->trig, 0);
         if (k == SUS_MAGNE && fx_on) dualsense_glow(DS_GLOW_MAGNESIS, .7f);
         if (k == SUS_SLOWMO && fx_on) {
@@ -1817,7 +1836,8 @@ void dualsense_fx_render(float *l, float *r, int n, double rate, float gain) {
         if (st != 3) continue;
         const Snd *sound = atomic_load_explicit(&s->snd, memory_order_acquire);
         if (!on || s->epoch != fx_epoch ||
-            (weather == DS_PAUSED && (!sound || sound->fx < FX_UI_CURSOR || sound->fx > FX_UI_DISCARD))) {
+            (weather == DS_PAUSED && (!sound || sound->fx < FX_UI_CURSOR || sound->fx > FX_UI_DISCARD)) ||
+            (weather == DS_CUTSCENE && (!sound || !cutscene_mini_event_fx(sound->fx)))) {
             atomic_store_explicit(&s->snd, NULL, memory_order_relaxed);
             atomic_store_explicit(&s->wave, 0, memory_order_relaxed);
             atomic_store_explicit(&s->state, 0, memory_order_release);
@@ -1853,7 +1873,7 @@ void dualsense_fx_render(float *l, float *r, int n, double rate, float gain) {
         float b = atomic_load_explicit(&sus_to_r[k], memory_order_relaxed);
         float m = a > b ? a : b;
         bool rain_slot = (k == SUS_RAIN_LIGHT || k == SUS_RAIN_HEAVY);
-        bool slot_on = rain_slot ? allow_rain : (on && weather != DS_PAUSED);
+        bool slot_on = rain_slot ? allow_rain : (on && weather != DS_PAUSED && (weather != DS_CUTSCENE || k == SUS_COOK));
         target[k] = slot_on && sustain_live(k, t) ? m : 0.0f;
         if (rain_slot && weather == DS_SUN_SHOWER) target[k] *= .60f;
         tl[k] = m > 0 ? a / m : 1, tr[k] = m > 0 ? b / m : 1;
@@ -1869,7 +1889,7 @@ void dualsense_fx_render(float *l, float *r, int n, double rate, float gain) {
     if (gust > 0 || snow_level > .0001f) {
         for (int i = 0; i < n; i++) {
             snow_level += (gust - snow_level) * kf;
-            if (!on || weather == DS_PAUSED) continue;
+            if (!on || weather == DS_PAUSED || weather == DS_CUTSCENE) continue;
             float pan = .35f * sinf((float)(TAU * .45 * sus_t));
             float wind = .42f * gain * snow_level;
             l[i] += wind * (1 + pan) * noise(6, 0, k80);

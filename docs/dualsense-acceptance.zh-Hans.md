@@ -2,7 +2,7 @@
 
 [总 SPEC v1.4](dualsense-spec.zh-Hans.md) · [地面与天气附录 v0.3](dualsense-terrain-weather-spec.zh-Hans.md) · [414 组软件测试明细](dualsense-matrix.csv)
 
-**已通过多轮有线 DualSense 实机游玩测试与全部软件回归，已编译就绪并独立开源发布（`ddd-ms/savagewind-dualsense`）。** Windows 11、游戏 1.9.0、标准 DualSense USB（`VID_054C&PID_0CE6`，固件 `0x630`，SDL3 3.4.22）。8 个回归目标全通（含 **29 组沉浸测试**、31 个本机 RomFS 音库、25 段神庙仪式与传送流音频包络、14 语种 UI 零缺项）。
+**已通过多轮有线 DualSense 实机游玩测试与全部软件回归，已编译就绪并独立开源发布（`ddd-ms/savagewind-dualsense`）。** Windows 11、游戏 1.9.0、标准 DualSense USB（`VID_054C&PID_0CE6`，固件 `0x630`，SDL3 3.4.22）。8 个回归目标全通（含 **30 组沉浸测试**、31 个本机 RomFS 音库、**57 段**神庙仪式/里程碑与传送流音频包络、14 语种 UI 零缺项）。
 
 本次仅更新独立版的可执行文件和配套导入库。游戏库 ID `87d2d367e950cca8` 一致；通过 `third_party/savagewind-dualsense` 子模块编译所得产物与已部署程序逐字节一致，原版程序、玩家配置和 20 个存档文件保持未变。
 
@@ -43,6 +43,6 @@
 3. **雷雨天气雷声失真与灯带黄白跳变（已实机验证通过）**：实测 `SE_WeatherThunder1/2/3` 74–99% 能量在 350 Hz 以下，20 mm 高通小喇叭播雷必然产生风噪/失真且与远雷错位，因此彻底取消小喇叭播雷，雷声交还主音箱，手柄保留 VCM 滚雷 + 纯冷白蓝 `#DCF0FF` 550 ms 完整双闪（雷雨场景近/远落雷统一映射 `DS_GLOW_FLASH`，消除暗谷期串出黄色电击色）。
 4. **四英杰解锁判定与 5 颗白灯交互定稿（已实机验证通过）**：修复 BotW 新档默认将 `player + 0x1ccc/+0x1cd0/+0x1cd4` 初始化为 `3` 导致未通关神兽就常亮 4 颗白灯的问题，严格改为读取实时 `Clear_Remains*` / `hero_soul_*`；默认改用「四英杰能力」模式：开局仅亮中心 1 颗 `○○●○○`，蹲下潜行（`player + 0xcec & 4`）时中心灯清除 `out[43]` bit `0x20` 启用 DualSense 硬件平滑淡入淡出 1.6 s 呼吸灯（不多亮第二颗），每解锁 1 个英杰多亮 1 颗、冷却中慢速平滑呼吸闪烁；USB 500 ms 保活同步重申 RGB 与白灯。
 5. **过场动画、预渲染 WebM 播片与 NPC 对话四态适配（28/28 通过）**：修复原实现将 `in_event` / `dialogue` 混入 `DS_PAUSED` 导致过场内任天堂原生 `nn::hid` HD 震动被误杀、未检测预渲染播片 `g_movie_playing` 以及灯带跳菜单暗绿的问题；拆分为 `PLAY / CUTSCENE / DIALOGUE / PAUSED` 四态并分离 `native_vcm_output` 与 `world_output`。
-6. **初始四神庙勇导石添加道具、克服之证与传送震动/灯带（29/29 通过）**：修复 `pc_cursor = 1` 下 `input.c` 将 `pc_cursor_active()` 传入 `dualsense_frame()` 以及 `framepace_paused()` 误判过场 `AllPauseAndHide` 导致原生震动被清零的问题；从本机 RomFS 预提取 25 段勇导石（`Event_DownloadTerminal_*` / `Event_DownloadDripCatch03`）、克服之证（`Event_DungeonPriest_*`）与传送（`Event_Demo_MapWarpIn/Out` / `Event_Demo_GoddessWarpOut`）流音频的 100 Hz 真实包络驱动毫秒同步纯握把 VCM 震动（跳过过场 25 ms 平滑淡出、零小喇叭串音）与古代希卡蓝/圣金/传送青蓝灯带脉冲。
+6. **初始四神庙勇导石、克服之证、传送与 3 类系统性同类根因修复（30/30 通过，57/57 RomFS 校验）**：修复 `pc_cursor = 1` 与过场 `AllPauseAndHide` 误杀原生震动、WebM 播片 >500 ms 停更 VFR 误退暂停态、`in_event` 一刀切误杀开箱/烹饪/克洛格/妖精/米法等迷你过场 VCM 的三类系统性根因；将本机 RomFS 100 Hz 真实音频包络 VCM + 联动灯带扩展至全部 **57 段**仪式/里程碑/传送流音频（覆盖勇导石、克服之证、传送、女神像换心/精力、希卡塔升起、神庙出土/升降梯、拔大师剑、大妖精强化、料理成功、克洛格扩包与找回回忆），并新增第 29、30 组防回归测试锁定全部边界。
 
-最新编译校验程序 SHA-256：`376DEFD29074F4DA79C4FCDBB93D973733990E8527B02C2E8B8FA1712CEC8ECB`（`GAMELIB_ID = 87d2d367e950cca8`）。
+最新编译校验程序 SHA-256：`83F6CC3B5C77ABF556082C601EA9DC8BAF5DE53B2B8329859DBA09A0AC0B45D3`（`GAMELIB_ID = 87d2d367e950cca8`）。

@@ -515,9 +515,10 @@ static SpkVoiceTrack g_spk_voices[SPK_VOICE_TRACK_MAX];
 static int g_spk_nvoices;
 static pthread_mutex_t g_spk_voice_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// ---- Real-envelope Ceremony & Fast-Travel VCM Haptics + Lightbar (Shrine Guidance Stone, Spirit Orb, Warp)
+// ---- Real-envelope Ceremony & Fast-Travel VCM Haptics + Lightbar (Shrine Guidance Stone, Spirit Orb, Warp,
+// Goddess Statue, Sheikah Tower, Master Sword, Great Fairy, Cooking, Hestu & Memories)
 // Zero speaker audio (respects cinema cutscene silence); tracks each stream's exact 100 Hz decoded audio envelope.
-#define CERE_COEF_MAX 96
+#define CERE_COEF_MAX 256
 #define CERE_SLOTS 4
 #define CERE_ENV_HZ 100
 #define CERE_MAX_BINS 2048  // up to 20.48 s per stream
@@ -559,6 +560,43 @@ static const CereDef k_cere_defs[DS_CERE_COUNT] = {
     [DS_CERE_WARP_IN_TRIAL]      = {"Sound/Resource/Stream/Event_Demo_MapWarpIn_Endurance.bfstm",         NULL,  88.0f, 210.0f, 0.64f, 2.8f,  1, DS_CERE_GLOW_WARP},
     [DS_CERE_WARP_OUT_TRIAL]     = {"Sound/Resource/Stream/Event_Demo_MapWarpOut_Endurance.bfstm",        NULL,  92.0f, 215.0f, 0.64f, 2.6f, -1, DS_CERE_GLOW_WARP},
     [DS_CERE_WARP_BORDER]        = {"Sound/Resource/Stream/Event_Warpin_LightBorder.bfstm",               NULL, 108.0f, 235.0f, 0.50f, 2.2f,  0, DS_CERE_GLOW_WARP},
+    // Goddess Statue / Horned Statue Heart & Stamina Vessel
+    [DS_CERE_GODDESS_SHINE]      = {"Sound/Resource/Stream/Event_GoddesShine01.bfstm",                    NULL, 110.0f, 230.0f, 0.52f, 1.5f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_VESSEL_FALL]        = {"Sound/Resource/Stream/Event_Utsuwa_Falling.bfstm",                   NULL,  98.0f, 215.0f, 0.62f, 1.4f, -1, DS_CERE_GLOW_ORB},
+    [DS_CERE_DEMON_AUREOLE]      = {"Sound/Resource/Stream/Event_DemonStatue_Aureole.bfstm",              NULL,  78.0f, 175.0f, 0.54f, 1.2f,  0, DS_CERE_GLOW_ORB},
+    // Sheikah Tower Rise & Shrine Emergence
+    [DS_CERE_TOWER_QUAKE]        = {"Sound/Resource/Stream/Event_Demo004_0_MapTowerQuake01.bfstm",        NULL,  58.0f, 130.0f, 0.68f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_TOWER_ACTIVATE]     = {"Sound/Resource/Stream/Event_MapTower_Activate.bfstm",                NULL,  84.0f, 195.0f, 0.58f, 1.3f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_TOWER_EMBLEM]       = {"Sound/Resource/Stream/Event_MapTowerFirst_EmblemShining.bfstm",      NULL, 116.0f, 240.0f, 0.46f, 1.6f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_TOWER_WING]         = {"Sound/Resource/Stream/Event_MapTowerWingBefore_Open.bfstm",          NULL,  72.0f, 160.0f, 0.54f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_SHRINE_APPEAR]      = {"Sound/Resource/Stream/Event_DungeonAppearance01.bfstm",              NULL,  64.0f, 145.0f, 0.66f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_SHRINE_APPEAR_CHAMP]= {"Sound/Resource/Stream/Event_DungeonAppearance_Champion.bfstm",       NULL,  64.0f, 145.0f, 0.66f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_SHRINE_APPEAR_WATER]= {"Sound/Resource/Stream/Event_DungeonAppearance_ChampionWater.bfstm",  NULL,  68.0f, 155.0f, 0.64f, 1.2f,  0, DS_CERE_GLOW_SHEIKAH},
+    // Shrine Elevators
+    [DS_CERE_ELEV_LIGHT]         = {"Sound/Resource/Stream/Event_EntranceElevator_Light01.bfstm",         NULL, 118.0f, 235.0f, 0.42f, 1.4f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_ELEV_MOVE1]         = {"Sound/Resource/Stream/Event_EntranceElevator_Move01.bfstm",          NULL,  66.0f, 140.0f, 0.50f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_ELEV_MOVE2]         = {"Sound/Resource/Stream/Event_EntranceElevator_Move02.bfstm",          NULL,  66.0f, 140.0f, 0.50f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_START_ELEV_ARRIVE]  = {"Sound/Resource/Stream/Event_StartPointElevator_Arrival01.bfstm",     NULL,  74.0f, 165.0f, 0.52f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_START_ELEV_DOWN]    = {"Sound/Resource/Stream/Event_StartPointElevator_Down01.bfstm",        NULL,  66.0f, 140.0f, 0.48f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_START_ELEV_UP]      = {"Sound/Resource/Stream/Event_StartPointElevator_Up01.bfstm",          NULL,  68.0f, 145.0f, 0.48f, 0.0f,  0, DS_CERE_GLOW_SHEIKAH},
+    // Master Sword Pull & Resonance
+    [DS_CERE_MS_ENERGY]          = {"Sound/Resource/Stream/Event_MasterSwordPullout_Energy01.bfstm",      NULL,  94.0f, 225.0f, 0.68f, 2.0f,  1, DS_CERE_GLOW_ORB},
+    [DS_CERE_MS_EFFECT1]         = {"Sound/Resource/Stream/Event_MasterSwordPullout_Effect01.bfstm",      NULL, 108.0f, 245.0f, 0.62f, 1.8f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_MS_EFFECT3]         = {"Sound/Resource/Stream/Event_MasterSwordPullout_Effect03.bfstm",      NULL, 102.0f, 240.0f, 0.66f, 1.8f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_MS_CANCEL]          = {"Sound/Resource/Stream/Event_MasterSwordPullout_Cancel01.bfstm",      NULL,  82.0f, 175.0f, 0.46f, 0.0f, -1, DS_CERE_GLOW_ORB},
+    [DS_CERE_MS_AURA]            = {"Sound/Resource/Stream/Event_Pl_CompleteMasterSword_SwordAura.bfstm", NULL, 124.0f, 260.0f, 0.56f, 1.8f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_MS_GLOW]            = {"Sound/Resource/Stream/Event_Pl_MasterSwordGlow_S.bfstm",             NULL, 132.0f, 265.0f, 0.44f, 1.4f,  0, DS_CERE_GLOW_ORB},
+    // Great Fairy, Cooking Success, Hestu & Memories
+    [DS_CERE_FAIRY_OMEN]         = {"Sound/Resource/Stream/Event_DressFairy_AppearOmen.bfstm",            NULL,  86.0f, 195.0f, 0.48f, 1.5f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_FAIRY_BUD]          = {"Sound/Resource/Stream/Event_DressFairy_Bud_Open00.bfstm",            NULL,  74.0f, 170.0f, 0.58f, 1.2f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_FAIRY_UP2]          = {"Sound/Resource/Stream/Event_DressFairy_Upgrade_02.bfstm",            NULL, 104.0f, 225.0f, 0.54f, 1.6f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_FAIRY_UP3]          = {"Sound/Resource/Stream/Event_DressFairy_Upgrade_03.bfstm",            NULL, 104.0f, 225.0f, 0.58f, 1.8f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_FAIRY_UP4]          = {"Sound/Resource/Stream/Event_DressFairy_Upgrade_04.bfstm",            NULL, 100.0f, 230.0f, 0.64f, 2.0f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_COOK_SUCCESS]       = {"Sound/Resource/Stream/Event_Cook_Success.bfstm",                     NULL, 128.0f, 250.0f, 0.46f, 1.6f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_HESTU_DANCE]        = {"Sound/Resource/Stream/Event_KorogMinister_effect.bfstm",             NULL, 112.0f, 230.0f, 0.50f, 2.2f,  0, DS_CERE_GLOW_ORB},
+    [DS_CERE_MEMORY_START]       = {"Sound/Resource/Stream/Event_Remember_00.bfstm",                      NULL, 116.0f, 240.0f, 0.46f, 1.8f,  1, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_MEMORY_END]         = {"Sound/Resource/Stream/Event_RememberEnd_00.bfstm",                   NULL, 116.0f, 240.0f, 0.44f, 1.8f, -1, DS_CERE_GLOW_SHEIKAH},
+    [DS_CERE_MEMORY_END_LAST]    = {"Sound/Resource/Stream/Event_RememberEnd_Last.bfstm",                 NULL, 112.0f, 235.0f, 0.48f, 1.8f, -1, DS_CERE_GLOW_SHEIKAH},
 };
 
 typedef struct {
@@ -3418,15 +3456,21 @@ static void hid_state_update(SDL_Gamepad *pad, bool focused, int bow_tension_hin
         return;
     }
     uint64_t frame = atomic_load_explicit(&play_ns, memory_order_relaxed);
-    bool live_frame = within_ns(now, frame, MS(500));
+    bool movie_now = framepace_movie_playing();
+    bool live_frame = movie_now || within_ns(now, frame, MS(500));
 #ifdef SW_RUNTIME
     bool ui_cap = menu_input_captured();
 #else
     bool ui_cap = false;
 #endif
-    DsSessionMode mode = (focused && live_frame && !ui_cap)
-                             ? (DsSessionMode)atomic_load_explicit(&g_frame_mode, memory_order_relaxed)
-                             : DS_MODE_PAUSED;
+    bool loading = framepace_loading_ui();
+    DsSessionMode mode = DS_MODE_PAUSED;
+    if (focused && live_frame && !ui_cap && !loading) {
+        if (movie_now && !within_ns(now, frame, MS(500)))
+            mode = DS_MODE_CUTSCENE;  // WebM movie pauses 3D VFR (>500 ms); stay in cinema mode, never snap to PAUSED!
+        else
+            mode = (DsSessionMode)atomic_load_explicit(&g_frame_mode, memory_order_relaxed);
+    }
     bool play = g_settings.adaptive_triggers && mode == DS_MODE_PLAY;
     bool led_play = (mode == DS_MODE_PLAY);
 
@@ -3527,7 +3571,6 @@ static void hid_state_update(SDL_Gamepad *pad, bool focused, int bow_tension_hin
             }
         }
     }
-    bool loading = framepace_loading_ui();
     bool in_menu = (mode == DS_MODE_PAUSED);
     uint8_t raw_pled = 0, cur_pled = 0, cur_mute = 0;
     bool set_pled = false, set_mute = false, pled_fade = false;
@@ -3828,11 +3871,18 @@ bool dualsense_update(SDL_Gamepad *pad, bool focused, int bow_tension_hint) {
 #else
     bool ui_cap = false;
 #endif
-    bool live_frame = within_ns(now, atomic_load_explicit(&play_ns, memory_order_acquire), MS(500));
-    DsSessionMode mode = (active_session && live_frame && !ui_cap)
-                             ? (DsSessionMode)atomic_load_explicit(&g_frame_mode, memory_order_relaxed)
-                             : DS_MODE_PAUSED;
-    DsWeather scene = (active_session && live_frame && !ui_cap)
+    bool movie_now = framepace_movie_playing();
+    bool loading_now = framepace_loading_ui();
+    uint64_t frame_ts = atomic_load_explicit(&play_ns, memory_order_acquire);
+    bool live_frame = movie_now || within_ns(now, frame_ts, MS(500));
+    DsSessionMode mode = DS_MODE_PAUSED;
+    if (active_session && live_frame && !ui_cap && !loading_now) {
+        if (movie_now && !within_ns(now, frame_ts, MS(500)))
+            mode = DS_MODE_CUTSCENE;
+        else
+            mode = (DsSessionMode)atomic_load_explicit(&g_frame_mode, memory_order_relaxed);
+    }
+    DsWeather scene = (active_session && live_frame && !ui_cap && !loading_now)
                           ? (DsWeather)atomic_load_explicit(&g_frame_weather, memory_order_relaxed)
                           : DS_PAUSED;
     bool allow_native = active_session && mode != DS_MODE_PAUSED;
@@ -3848,11 +3898,12 @@ bool dualsense_update(SDL_Gamepad *pad, bool focused, int bow_tension_hint) {
     }
     native_vcm_output = allow_native;
     world_output = playing;
-    // Cutscenes & pre-rendered movies are pure native_only: Nintendo's nn::hid HD Rumble passes straight through
-    // while ALL extended FX VCM and controller-speaker layers stay completely silent.
-    bool allow_fx = active_session && mode != DS_MODE_CUTSCENE;
-    dualsense_fx_set_scene(playing ? scene : DS_PAUSED);
-    dualsense_fx_enable(allow_fx, allow_fx && last_hd);
+    // During DS_MODE_CUTSCENE / DS_MODE_DIALOGUE, keep fx_scene at DS_CUTSCENE so footsteps, rain, snow,
+    // thunder, and controller speaker stay 100% silent while explicit interactive mini-events (chest open/kick,
+    // cooking pot, Korok, Fairy/Mipha resurrection, heart up, item get, quest clear) still render pure VCM haptics!
+    DsWeather fx_sc = playing ? scene : (allow_native ? DS_CUTSCENE : DS_PAUSED);
+    dualsense_fx_set_scene(fx_sc);
+    dualsense_fx_enable(active_session, active_session && last_hd);
     hid_state_update(pad, focused, bow_tension_hint, usb_on, now);
     return last_suppress_rumble;
 }

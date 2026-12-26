@@ -73,7 +73,7 @@ void dualsense_fx_render(float *l, float *r, int n, double rate, float gain);
 void dualsense_fx_enable(bool on, bool hd);
 // Non-negative values follow the game's current weather, not the forecast/settings indexes.
 typedef enum {
-    DS_PAUSED = -3, DS_INDOORS, DS_UNKNOWN_WEATHER,
+    DS_CUTSCENE = -4, DS_PAUSED = -3, DS_INDOORS, DS_UNKNOWN_WEATHER,
     DS_CLEAR, DS_CLOUDY, DS_RAIN, DS_HEAVY_RAIN, DS_SNOW, DS_HEAVY_SNOW,
     DS_THUNDERSTORM, DS_THUNDER_RAIN, DS_SUN_SHOWER
 } DsWeather;
@@ -176,6 +176,43 @@ enum {
     DS_CERE_WARP_IN_TRIAL,
     DS_CERE_WARP_OUT_TRIAL,
     DS_CERE_WARP_BORDER,
+    // Goddess Statue / Horned Statue Heart & Stamina Vessel
+    DS_CERE_GODDESS_SHINE,
+    DS_CERE_VESSEL_FALL,
+    DS_CERE_DEMON_AUREOLE,
+    // Sheikah Tower Rise & Shrine Emergence
+    DS_CERE_TOWER_QUAKE,
+    DS_CERE_TOWER_ACTIVATE,
+    DS_CERE_TOWER_EMBLEM,
+    DS_CERE_TOWER_WING,
+    DS_CERE_SHRINE_APPEAR,
+    DS_CERE_SHRINE_APPEAR_CHAMP,
+    DS_CERE_SHRINE_APPEAR_WATER,
+    // Shrine Elevators
+    DS_CERE_ELEV_LIGHT,
+    DS_CERE_ELEV_MOVE1,
+    DS_CERE_ELEV_MOVE2,
+    DS_CERE_START_ELEV_ARRIVE,
+    DS_CERE_START_ELEV_DOWN,
+    DS_CERE_START_ELEV_UP,
+    // Master Sword Pull & Resonance
+    DS_CERE_MS_ENERGY,
+    DS_CERE_MS_EFFECT1,
+    DS_CERE_MS_EFFECT3,
+    DS_CERE_MS_CANCEL,
+    DS_CERE_MS_AURA,
+    DS_CERE_MS_GLOW,
+    // Great Fairy, Cooking Success, Hestu & Memories
+    DS_CERE_FAIRY_OMEN,
+    DS_CERE_FAIRY_BUD,
+    DS_CERE_FAIRY_UP2,
+    DS_CERE_FAIRY_UP3,
+    DS_CERE_FAIRY_UP4,
+    DS_CERE_COOK_SUCCESS,
+    DS_CERE_HESTU_DANCE,
+    DS_CERE_MEMORY_START,
+    DS_CERE_MEMORY_END,
+    DS_CERE_MEMORY_END_LAST,
     DS_CERE_COUNT
 };
 
