@@ -2547,10 +2547,25 @@ static void test_systemic_event_and_movie_regressions(void) {
     g_now_ns += MS(100);
     scene_frame(DS_CLEAR);
     assert(mock_led_rgb[0] > 180 && mock_led_rgb[1] > 140);  // Sacred Gold glow during Master Sword pull!
+
+    // 4. Hestu Maraca Dance (Demo707_0: Event_BGM_KorogMinister.bfstm) + Pouch Extend (Sys_Pouch_Extend.bfstm)
+    //    must drive bouncy L/R alternating VCM grip shakes and golden lightbar inside AllPauseAndHide cutscenes!
+    dualsense_speaker_drop_voice(0xDDD1ull);
+    capture(2400);
+    int16_t c_hestu[16] = {71, 72, 73, 74, 75, 76, 77, 78, 501, 502, 503, 504, 505, 506, 507, 508};
+    cere_register_coef((const uint8_t *)c_hestu, DS_CERE_HESTU_BGM);
+    assert(cere_commit_pcm16(ms_pcm, sizeof ms_pcm / 2, 48000, DS_CERE_HESTU_BGM));
+    dualsense_speaker_on_voice(0xDDD2ull, c_hestu);
+    capture(1920);
+    Output h_o = capture(3600);
+    assert(h_o.spk == 0.0 && h_o.left > 0.30f && h_o.right > 0.30f);
+    g_now_ns += MS(100);
+    scene_frame(DS_CLEAR);
+    assert(mock_led_rgb[0] > 180 && mock_led_rgb[1] > 140);  // Sacred Gold pulse during Hestu dance!
     g_in_event = false;
 
     dualsense_reset();
-    puts("[PASS] 30. Systemic regressions: in-event mini-events (chest/cook/Korok/Mipha), WebM >500ms stall, & milestone envelopes");
+    puts("[PASS] 30. Systemic regressions: in-event mini-events (chest/cook/Korok/Mipha), WebM >500ms stall, Hestu dance & milestone envelopes");
 }
 
 static void test_sw_runtime_bridges(void) {
