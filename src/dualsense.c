@@ -15,12 +15,15 @@
 //
 // SAVAGEWIND_DS_LOG=1 logs devices and trigger/speaker transitions (2: each FX sound too).
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_hidapi.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #include "hle.h"
 #include "dualsense.h"
@@ -2477,7 +2480,10 @@ static bool cere_lightbar_sample(uint64_t now, uint8_t out_rgb[3], float *out_al
     return true;
 }
 
+static pthread_mutex_t vcm_synth_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static void synth_vcm(float *l, float *r, int n, double rate) {
+    pthread_mutex_lock(&vcm_synth_lock);
     enum { MAX_N = 256 };
     if (n > MAX_N) n = MAX_N;
     float nat_l[MAX_N], nat_r[MAX_N], fx_l[MAX_N], fx_r[MAX_N];
@@ -2528,6 +2534,7 @@ static void synth_vcm(float *l, float *r, int n, double rate) {
     bool cere_active = native && render_ceremony_vcm(fx_l, fx_r, n, rate, gain);
     if (native) render_cinema_vcm(fx_l, fx_r, n, rate, gain, cere_active);
     ds_vcm_duck_mix(l, r, nat_l, nat_r, fx_l, fx_r, n, rate, native_amp, &vcm_duck_gain);
+    pthread_mutex_unlock(&vcm_synth_lock);
 }
 
 // ------------------------------------------------------------------ USB 4-ch 48 kHz unified audio stream
@@ -2618,7 +2625,9 @@ static void usb_open(SDL_Gamepad *pad, SDL_AudioDeviceID dev) {
         LOG("[dualsense] DualSense USB audio device didn't open: %s\n", SDL_GetError());
         return;
     }
+    pthread_mutex_lock(&vcm_synth_lock);
     reset_actuators();
+    pthread_mutex_unlock(&vcm_synth_lock);
     spk_clear_slots();
     ds_hpf350_init(&g_spk_hpf, USB_RATE);
     g_spk_hpf_inited = true;
@@ -2647,11 +2656,18 @@ static bool usb_update(SDL_Gamepad *pad, bool want, uint64_t now) {
     return usb_stream != NULL;
 }
 
-// ------------------------------------------------------------------ Bluetooth 0x32 3 kHz haptics reports
+// ------------------------------------------------------------------ Bluetooth 0x32 3 kHz haptics reports (async worker)
+// Clean-room C implementation of the Sony DualSense Bluetooth HID output report 0x32 wire format documented by SAxense
+// (https://apps.sdore.me/SAxense), ds5-bt-haptics / DS5Dongle, and rx580-SavageWindRecomp (see THIRD_PARTY.md).
 #define BT_RATE 3000
 #define BT_FRAMES 32
 #define BT_REPORT 142
 #define BT_PERIOD_NS 10666667ull
+#define BT_QUIET_LIMIT 48
+#define BT_FALLBACK_FAILS 4
+#define BT_MAX_FAILS 8
+#define BT_BACKOFF_MIN_NS 5000000000ull
+#define BT_BACKOFF_MAX_NS 60000000000ull
 
 static uint32_t crc_table[256];
 
@@ -2694,84 +2710,287 @@ static void bt_report(uint8_t *rep, const float *l, const float *r, unsigned seq
     rep[BT_REPORT - 2] = (uint8_t)(crc >> 16), rep[BT_REPORT - 1] = (uint8_t)(crc >> 24);
 }
 
-static SDL_hid_device *bt_dev;
-static SDL_Gamepad *bt_pad;
-static pthread_t bt_thread;
-static _Atomic bool bt_run;
-static uint64_t bt_next_try_ns;
-
-static void *bt_sender(void *arg) {
-    SDL_hid_device *dev = arg;
-    const char *f = getenv("SAVAGEWIND_DS_BT_FORMAT");
-    bool saxense = f && !strcmp(f, "saxense");
-    uint8_t rep[BT_REPORT];
-    float l[BT_FRAMES], r[BT_FRAMES];
-    unsigned seq = 0, counter = 0, quiet = 0, fails = 0;
-    uint64_t next = plat_now_ns();
-    while (bt_run) {
-        synth_vcm(l, r, BT_FRAMES, BT_RATE);
-        bool silent = true;
-        for (int i = 0; i < BT_FRAMES && silent; i++) silent = fabsf(l[i]) < 1.0f / 256 && fabsf(r[i]) < 1.0f / 256;
-        quiet = silent ? quiet + 1 : 0;
-        if (quiet < 48) {
-            bt_report(rep, l, r, seq++, counter++, saxense);
-            if (SDL_hid_write(dev, rep, sizeof rep) < 0) {
-                if (!fails++) LOG("[dualsense] Bluetooth haptics report not sent: %s\n", SDL_GetError());
-            } else if (fails) {
-                fails = 0;
-            }
-        }
-        next += BT_PERIOD_NS;
-        uint64_t now = plat_now_ns();
-        if (now > next + 50000000ull) next = now;
-        else plat_wait_until_ns(next);
+static void bt_norm_serial_ascii(const char *src, char *dst, size_t cap) {
+    if (!cap) return;
+    size_t n = 0;
+    for (; src && *src && n + 1 < cap; src++) {
+        unsigned char c = (unsigned char)*src;
+        if (c == ':' || c == '-' || c == ' ' || c == '\t') continue;
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        dst[n++] = (char)c;
     }
-    return NULL;
+    dst[n] = '\0';
 }
 
-static SDL_hid_device *bt_device(SDL_Gamepad *pad) {
+static void bt_norm_serial_wide(const wchar_t *src, char *dst, size_t cap) {
+    if (!cap) return;
+    size_t n = 0;
+    for (; src && *src && n + 1 < cap; src++) {
+        wchar_t c = *src;
+        if (c == L':' || c == L'-' || c == L' ' || c == L'\t') continue;
+        if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
+        if (c > 0 && c < 128) dst[n++] = (char)c;
+    }
+    dst[n] = '\0';
+}
+
+typedef struct {
+    SDL_Gamepad *pad;  // opaque token for change detection; never dereferenced on the worker thread
+    char path[512];
+    char serial[128];  // normalized lowercase serial without ':'/'-'
+    unsigned short vid, pid;
+} BtTarget;
+
+static bool bt_target_same(const BtTarget *a, const BtTarget *b) {
+    return a->pad == b->pad && a->vid == b->vid && a->pid == b->pid &&
+           !strcmp(a->path, b->path) && !strcmp(a->serial, b->serial);
+}
+
+// Worker thread only: opens this exact controller's Bluetooth HID handle without ever picking another player's pad.
+static SDL_hid_device *bt_open_target(const BtTarget *t) {
     SDL_hid_init();
-    const char *path = SDL_GetGamepadPath(pad);
-    SDL_hid_device *d = path ? SDL_hid_open_path(path) : NULL;
-    if (d) return d;
-    static const unsigned short pids[] = {0x0ce6, 0x0df2};
-    for (size_t k = 0; k < sizeof pids / sizeof *pids && !d; k++) {
-        SDL_hid_device_info *all = SDL_hid_enumerate(0x054c, pids[k]);
-        for (SDL_hid_device_info *i = all; i && !d; i = i->next)
-            if (i->bus_type == SDL_HID_API_BUS_BLUETOOTH && i->path) d = SDL_hid_open_path(i->path);
+    if (t->path[0]) {
+        SDL_hid_device *d = SDL_hid_open_path(t->path);
+        if (d) return d;
+    }
+    // Never fall back to an arbitrary Bluetooth DualSense if serial is unavailable: a second player's pad could be picked.
+    if (!t->serial[0]) return NULL;
+    unsigned short vid = t->vid ? t->vid : 0x054c;
+    unsigned short pids[2] = {t->pid ? t->pid : 0x0ce6, t->pid ? 0 : 0x0df2};
+    SDL_hid_device *d = NULL;
+    for (int k = 0; k < 2 && pids[k] && !d; k++) {
+        SDL_hid_device_info *all = SDL_hid_enumerate(vid, pids[k]);
+        for (SDL_hid_device_info *i = all; i && !d; i = i->next) {
+            if (i->bus_type != SDL_HID_API_BUS_BLUETOOTH || !i->path || !i->serial_number) continue;
+            char norm[128];
+            bt_norm_serial_wide(i->serial_number, norm, sizeof norm);
+            if (norm[0] && !strcmp(norm, t->serial)) d = SDL_hid_open_path(i->path);
+        }
         SDL_hid_free_enumeration(all);
     }
     return d;
 }
 
+static pthread_mutex_t bt_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t bt_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t bt_state_cond = PTHREAD_COND_INITIALIZER;
+static bool bt_worker_started;
+static bool bt_worker_idle = true;
+static bool bt_try_pending;
+static BtTarget bt_target;
+static uint64_t bt_backoff_ns = BT_BACKOFF_MIN_NS;
+static uint64_t bt_retry_at_ns;
+static _Atomic bool bt_want;
+static _Atomic bool bt_confirmed;
+static _Atomic uint64_t bt_req_gen;
+static _Atomic uint64_t bt_active_gen;
+
+static void bt_note_failure_locked(uint64_t my_gen) {
+    if (atomic_load_explicit(&bt_req_gen, memory_order_acquire) == my_gen &&
+        atomic_load_explicit(&bt_want, memory_order_acquire)) {
+        uint64_t delay = bt_backoff_ns ? bt_backoff_ns : BT_BACKOFF_MIN_NS;
+        bt_retry_at_ns = plat_now_ns() + delay;
+        bt_backoff_ns = delay < BT_BACKOFF_MAX_NS / 2 ? delay * 2 : BT_BACKOFF_MAX_NS;
+    }
+}
+
+static void *bt_worker(void *arg) {
+    (void)arg;
+    const char *f = getenv("SAVAGEWIND_DS_BT_FORMAT");
+    bool saxense = f && !strcmp(f, "saxense");
+    uint8_t rep[BT_REPORT];
+    float l[BT_FRAMES], r[BT_FRAMES];
+    float zeros[BT_FRAMES] = {0};
+    for (;;) {
+        BtTarget req;
+        uint64_t my_gen;
+        pthread_mutex_lock(&bt_lock);
+        while (!atomic_load_explicit(&bt_want, memory_order_relaxed) || !bt_try_pending) {
+            bt_worker_idle = true;
+            pthread_cond_broadcast(&bt_state_cond);
+            pthread_cond_wait(&bt_cond, &bt_lock);
+        }
+        bt_try_pending = false;
+        bt_worker_idle = false;
+        req = bt_target;
+        my_gen = atomic_load_explicit(&bt_req_gen, memory_order_acquire);
+        pthread_mutex_unlock(&bt_lock);
+
+        SDL_hid_device *dev = bt_open_target(&req);
+        if (!dev) {
+            static uint64_t logged_gen = UINT64_MAX;
+            if (logged_gen != my_gen) {
+                logged_gen = my_gen;
+                LOG("[dualsense] Bluetooth HID handle unavailable (fallback to SDL rumble): %s\n", SDL_GetError());
+            }
+            pthread_mutex_lock(&bt_lock);
+            bt_note_failure_locked(my_gen);
+            pthread_mutex_unlock(&bt_lock);
+            continue;
+        }
+
+        // Probe with one silent 0x32 report BEFORE marking HD haptics active: if another app holds exclusive write
+        // access (SDL opened a read-only handle on Windows), normal SDL rumble stays uninterrupted.
+        unsigned seq = 0, counter = 0;
+        bt_report(rep, zeros, zeros, seq++, counter++, saxense);
+        if (SDL_hid_write(dev, rep, sizeof rep) < 0) {
+            static uint64_t logged_probe_gen = UINT64_MAX;
+            if (logged_probe_gen != my_gen) {
+                logged_probe_gen = my_gen;
+                LOG("[dualsense] Bluetooth haptics write denied (fallback to SDL rumble): %s\n", SDL_GetError());
+            }
+            SDL_hid_close(dev);
+            pthread_mutex_lock(&bt_lock);
+            bt_note_failure_locked(my_gen);
+            pthread_mutex_unlock(&bt_lock);
+            continue;
+        }
+
+        bool still_wanted = false;
+        pthread_mutex_lock(&bt_lock);
+        if (atomic_load_explicit(&bt_want, memory_order_acquire) &&
+            atomic_load_explicit(&bt_req_gen, memory_order_acquire) == my_gen) {
+            pthread_mutex_lock(&vcm_synth_lock);
+            reset_actuators();
+            pthread_mutex_unlock(&vcm_synth_lock);
+            bt_backoff_ns = BT_BACKOFF_MIN_NS;
+            bt_retry_at_ns = 0;
+            atomic_store_explicit(&bt_active_gen, my_gen, memory_order_release);
+            atomic_store_explicit(&bt_confirmed, true, memory_order_release);
+            pthread_cond_broadcast(&bt_state_cond);
+            still_wanted = true;
+        }
+        pthread_mutex_unlock(&bt_lock);
+        if (!still_wanted) {
+            SDL_hid_close(dev);
+            continue;
+        }
+
+        LOG("[dualsense] HD haptics over Bluetooth on (report 0x32, 3 kHz)\n");
+        unsigned quiet = 1, fails = 0;  // (probe packet was silent)
+        bool failed_out = false;
+        uint64_t next = plat_now_ns() + BT_PERIOD_NS;
+        while (atomic_load_explicit(&bt_want, memory_order_acquire) &&
+               atomic_load_explicit(&bt_req_gen, memory_order_acquire) == my_gen) {
+            synth_vcm(l, r, BT_FRAMES, BT_RATE);
+            bool silent = true;
+            for (int i = 0; i < BT_FRAMES && silent; i++) silent = fabsf(l[i]) < 1.0f / 256 && fabsf(r[i]) < 1.0f / 256;
+            quiet = silent ? quiet + 1 : 0;
+            if (quiet < BT_QUIET_LIMIT) {
+                bt_report(rep, l, r, seq++, counter++, saxense);
+                if (SDL_hid_write(dev, rep, sizeof rep) < 0) {
+                    if (!fails++) LOG("[dualsense] Bluetooth haptics report not sent: %s\n", SDL_GetError());
+                    if (fails >= BT_FALLBACK_FAILS)
+                        atomic_store_explicit(&bt_confirmed, false, memory_order_release);
+                    if (fails >= BT_MAX_FAILS) {
+                        failed_out = true;
+                        break;
+                    }
+                } else if (fails) {
+                    fails = 0;
+                }
+            }
+            if (!atomic_load_explicit(&bt_want, memory_order_acquire) ||
+                atomic_load_explicit(&bt_req_gen, memory_order_acquire) != my_gen)
+                break;
+            uint64_t now = plat_now_ns();
+            if (now > next + 50000000ull || next > now + 50000000ull) next = now;
+            else plat_wait_until_ns(next);
+            next += BT_PERIOD_NS;
+        }
+
+        atomic_store_explicit(&bt_confirmed, false, memory_order_release);
+        SDL_hid_close(dev);
+        LOG("[dualsense] HD haptics over Bluetooth off\n");
+        if (failed_out) {
+            pthread_mutex_lock(&bt_lock);
+            bt_note_failure_locked(my_gen);
+            pthread_mutex_unlock(&bt_lock);
+        }
+    }
+    return NULL;
+}
+
 static void bt_close(void) {
-    if (!bt_dev) return;
-    bt_run = false;
-    pthread_join(bt_thread, NULL);
-    SDL_hid_close(bt_dev);
-    bt_dev = NULL, bt_pad = NULL;
-    LOG("[dualsense] HD haptics over Bluetooth off\n");
+    pthread_mutex_lock(&bt_lock);
+    bool had = atomic_load_explicit(&bt_want, memory_order_relaxed);
+    atomic_store_explicit(&bt_want, false, memory_order_release);
+    atomic_store_explicit(&bt_confirmed, false, memory_order_release);
+    bt_try_pending = false;
+    bt_backoff_ns = BT_BACKOFF_MIN_NS;
+    bt_retry_at_ns = 0;
+    memset(&bt_target, 0, sizeof bt_target);
+    if (had) {
+        atomic_fetch_add_explicit(&bt_req_gen, 1, memory_order_acq_rel);
+        pthread_cond_signal(&bt_cond);
+    }
+    pthread_mutex_unlock(&bt_lock);
+}
+
+static void bt_close_if_pad(SDL_Gamepad *gone) {
+    if (!gone) return;
+    pthread_mutex_lock(&bt_lock);
+    bool match = bt_target.pad == gone;
+    pthread_mutex_unlock(&bt_lock);
+    if (match) bt_close();
+}
+
+static bool bt_is_confirmed(SDL_Gamepad *pad) {
+    if (!pad) return false;
+    pthread_mutex_lock(&bt_lock);
+    uint64_t gen = atomic_load_explicit(&bt_req_gen, memory_order_acquire);
+    bool ok = bt_target.pad == pad &&
+              atomic_load_explicit(&bt_want, memory_order_acquire) &&
+              atomic_load_explicit(&bt_confirmed, memory_order_acquire) &&
+              atomic_load_explicit(&bt_active_gen, memory_order_acquire) == gen;
+    pthread_mutex_unlock(&bt_lock);
+    return ok;
 }
 
 static bool bt_update(SDL_Gamepad *pad, bool want, uint64_t now) {
-    if (bt_dev && (!want || pad != bt_pad)) bt_close();
-    if (!bt_dev && want && now >= bt_next_try_ns) {
-        bt_next_try_ns = now + 5000000000ull;
-        SDL_hid_device *d = bt_device(pad);
-        if (!d) {
-            LOG("[dualsense] Bluetooth HID handle unavailable (fallback to SDL rumble): %s\n", SDL_GetError());
-            return false;
-        }
-        reset_actuators();
-        bt_dev = d, bt_pad = pad, bt_run = true;
-        if (pthread_create(&bt_thread, NULL, bt_sender, d) != 0) {
-            SDL_hid_close(d);
-            bt_dev = NULL, bt_pad = NULL, bt_run = false;
-            return false;
-        }
-        LOG("[dualsense] HD haptics over Bluetooth on (report 0x32, 3 kHz)\n");
+    if (!want || !pad) {
+        bt_close();
+        return false;
     }
-    return bt_dev != NULL;
+    BtTarget cur = {0};
+    cur.pad = pad;
+    cur.vid = SDL_GetGamepadVendor(pad);
+    cur.pid = SDL_GetGamepadProduct(pad);
+    const char *p = SDL_GetGamepadPath(pad);
+    if (p) snprintf(cur.path, sizeof cur.path, "%s", p);
+    bt_norm_serial_ascii(SDL_GetGamepadSerial(pad), cur.serial, sizeof cur.serial);
+
+    pthread_mutex_lock(&bt_lock);
+    if (!bt_worker_started) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, bt_worker, NULL) == 0) {
+            pthread_detach(t);
+            bt_worker_started = true;
+        }
+    }
+    if (!bt_worker_started) {
+        pthread_mutex_unlock(&bt_lock);
+        return false;
+    }
+    bool was_want = atomic_load_explicit(&bt_want, memory_order_relaxed);
+    if (!was_want || !bt_target_same(&bt_target, &cur)) {
+        bt_target = cur;
+        atomic_store_explicit(&bt_want, true, memory_order_release);
+        atomic_store_explicit(&bt_confirmed, false, memory_order_release);
+        atomic_fetch_add_explicit(&bt_req_gen, 1, memory_order_acq_rel);
+        bt_backoff_ns = BT_BACKOFF_MIN_NS;
+        bt_retry_at_ns = 0;
+        bt_try_pending = true;
+        pthread_cond_signal(&bt_cond);
+    } else if (bt_worker_idle && !bt_try_pending && now >= bt_retry_at_ns) {
+        bt_try_pending = true;
+        pthread_cond_signal(&bt_cond);
+    }
+    uint64_t gen = atomic_load_explicit(&bt_req_gen, memory_order_acquire);
+    bool active = atomic_load_explicit(&bt_confirmed, memory_order_acquire) &&
+                  atomic_load_explicit(&bt_active_gen, memory_order_acquire) == gen;
+    pthread_mutex_unlock(&bt_lock);
+    return active;
 }
 
 static bool hd_update(SDL_Gamepad *pad, uint64_t now, bool *out_usb) {
@@ -4163,7 +4382,6 @@ RT_ON_RESET(dualsense_reset) {
     last_suppress_rumble = false;
     last_shot_clear_ns = 0;
     usb_next_scan_ns = 0;
-    bt_next_try_ns = 0;
     draw_ns = 0;
     tpulled[0] = tpulled[1] = false;
 
@@ -4199,7 +4417,7 @@ RT_ON_RESET(dualsense_reset) {
 }
 
 bool dualsense_is_hd_active(SDL_Gamepad *pad) {
-    return pad && hd_live && ((usb_stream && usb_pad == pad) || (bt_dev && bt_pad == pad));
+    return pad && hd_live && ((usb_stream && usb_pad == pad) || bt_is_confirmed(pad));
 }
 
 bool dualsense_update(SDL_Gamepad *pad, bool focused, int bow_tension_hint) {
@@ -4287,8 +4505,8 @@ void dualsense_pad_closed(SDL_Gamepad *gone) {
         memset(&g_bow_tracker, 0, sizeof g_bow_tracker);
     }
     if (usb_pad == gone) usb_close();
-    if (bt_pad == gone) bt_close();
-    hd_live = last_hd && ((usb_stream != NULL) || (bt_dev != NULL));
+    bt_close_if_pad(gone);
+    hd_live = last_hd && ((usb_stream != NULL) || atomic_load_explicit(&bt_confirmed, memory_order_acquire));
     bump_duck_state(false, false, g_settings.dualsense_speaker_mode);
     pthread_mutex_lock(&hlock);
     if (hreq_pad == gone) {

@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <wchar.h>
 
 #include "../src/dualsense.c"
 
@@ -35,9 +37,13 @@ Settings g_settings = {
 uint64_t rt_log_bytes;
 void rt_log_capped(void) {}
 
-static uint64_t g_now_ns = 10000000000ull;  // 10 s
-uint64_t plat_now_ns(void) { return g_now_ns; }
-void plat_wait_until_ns(uint64_t target_ns) { g_now_ns = target_ns; }
+static _Atomic uint64_t g_now_ns = 10000000000ull;  // 10 s
+uint64_t plat_now_ns(void) { return atomic_load_explicit(&g_now_ns, memory_order_relaxed); }
+void plat_wait_until_ns(uint64_t target_ns) {
+    (void)target_ns;
+    struct timespec ts = {0, 200000};
+    nanosleep(&ts, NULL);
+}
 
 static VibrationValue g_vib[2];
 void vibration_values(VibrationValue out[2]) { out[0] = g_vib[0]; out[1] = g_vib[1]; }
@@ -63,6 +69,8 @@ bool framepace_blood_moon_event(void) { return g_blood_moon_event; }
 // ---- Mock SDL3 gamepad & 4-ch USB audio device for end-to-end verification
 static SDL_GamepadType mock_pad_type = SDL_GAMEPAD_TYPE_PS5;
 static SDL_JoystickConnectionState mock_conn = SDL_JOYSTICK_CONNECTION_WIRED;
+static const char *mock_pad_path = NULL;
+static const char *mock_pad_serial = NULL;
 static int mock_channels = 4;
 static uint8_t mock_last_effect[47];
 static uint8_t mock_setup_effect[47];
@@ -80,7 +88,10 @@ static int mock_audio_frames;
 
 SDL_GamepadType SDL_GetGamepadType(SDL_Gamepad *pad) { (void)pad; return mock_pad_type; }
 SDL_JoystickConnectionState SDL_GetGamepadConnectionState(SDL_Gamepad *pad) { (void)pad; return mock_conn; }
-const char *SDL_GetGamepadPath(SDL_Gamepad *pad) { (void)pad; return NULL; }
+const char *SDL_GetGamepadPath(SDL_Gamepad *pad) { (void)pad; return mock_pad_path; }
+const char *SDL_GetGamepadSerial(SDL_Gamepad *pad) { (void)pad; return mock_pad_serial; }
+Uint16 SDL_GetGamepadVendor(SDL_Gamepad *pad) { (void)pad; return 0x054c; }
+Uint16 SDL_GetGamepadProduct(SDL_Gamepad *pad) { (void)pad; return 0x0ce6; }
 bool SDL_SetGamepadLED(SDL_Gamepad *pad, Uint8 red, Uint8 green, Uint8 blue) {
     assert(pad != NULL);
     pthread_mutex_lock(&mock_hid_lock);
@@ -179,12 +190,67 @@ char *SDL_strcasestr(const char *haystack, const char *needle) {
     return NULL;
 }
 void SDL_free(void *mem) { free(mem); }
+static _Atomic bool mock_bt_open_ok = false;
+static _Atomic bool mock_bt_direct_path_ok = true;
+static _Atomic bool mock_bt_fail_writes = false;
+static _Atomic int mock_bt_opens, mock_bt_closes, mock_bt_write_attempts;
+static pthread_mutex_t mock_bt_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t mock_bt_cond = PTHREAD_COND_INITIALIZER;
+static bool mock_bt_block_writes, mock_bt_blocked_now;
+static char mock_bt_last_path[256];
+static pthread_t mock_bt_open_tid;
+static bool mock_bt_open_tid_set;
+
+static wchar_t mock_bt_ser_p2[] = L"AA:BB:CC:DD:EE:02";
+static wchar_t mock_bt_ser_p1[] = L"D4:2F:4B:26:7F:64";
+static char mock_bt_path_p2[] = "/dev/bt-dualsense-p2";
+static char mock_bt_path_p1[] = "/dev/bt-dualsense-p1";
+static SDL_hid_device_info mock_bt_enum_p1 = {
+    .path = mock_bt_path_p1, .vendor_id = 0x054c, .product_id = 0x0ce6,
+    .serial_number = mock_bt_ser_p1, .bus_type = SDL_HID_API_BUS_BLUETOOTH, .next = NULL,
+};
+static SDL_hid_device_info mock_bt_enum_p2 = {
+    .path = mock_bt_path_p2, .vendor_id = 0x054c, .product_id = 0x0ce6,
+    .serial_number = mock_bt_ser_p2, .bus_type = SDL_HID_API_BUS_BLUETOOTH, .next = &mock_bt_enum_p1,
+};
+
 int SDL_hid_init(void) { return 0; }
-SDL_hid_device *SDL_hid_open_path(const char *path) { (void)path; return NULL; }
-SDL_hid_device_info *SDL_hid_enumerate(unsigned short vid, unsigned short pid) { (void)vid; (void)pid; return NULL; }
+SDL_hid_device *SDL_hid_open_path(const char *path) {
+    pthread_mutex_lock(&mock_bt_lock);
+    mock_bt_open_tid = pthread_self();
+    mock_bt_open_tid_set = true;
+    pthread_mutex_unlock(&mock_bt_lock);
+    if (!atomic_load(&mock_bt_open_ok) || !path) return NULL;
+    if (!atomic_load(&mock_bt_direct_path_ok) && mock_pad_path && !strcmp(path, mock_pad_path)) return NULL;
+    pthread_mutex_lock(&mock_bt_lock);
+    snprintf(mock_bt_last_path, sizeof mock_bt_last_path, "%s", path);
+    pthread_mutex_unlock(&mock_bt_lock);
+    atomic_fetch_add(&mock_bt_opens, 1);
+    return (SDL_hid_device *)(uintptr_t)0xB7D3;
+}
+SDL_hid_device_info *SDL_hid_enumerate(unsigned short vid, unsigned short pid) {
+    (void)vid; (void)pid;
+    return atomic_load(&mock_bt_open_ok) ? &mock_bt_enum_p2 : NULL;
+}
 void SDL_hid_free_enumeration(SDL_hid_device_info *devs) { (void)devs; }
-int SDL_hid_write(SDL_hid_device *dev, const unsigned char *data, size_t len) { (void)dev; (void)data; (void)len; return -1; }
-int SDL_hid_close(SDL_hid_device *dev) { (void)dev; return 0; }
+int SDL_hid_write(SDL_hid_device *dev, const unsigned char *data, size_t len) {
+    (void)dev; (void)data;
+    atomic_fetch_add(&mock_bt_write_attempts, 1);
+    pthread_mutex_lock(&mock_bt_lock);
+    while (mock_bt_block_writes) {
+        mock_bt_blocked_now = true;
+        pthread_cond_broadcast(&mock_bt_cond);
+        pthread_cond_wait(&mock_bt_cond, &mock_bt_lock);
+    }
+    mock_bt_blocked_now = false;
+    pthread_mutex_unlock(&mock_bt_lock);
+    if (atomic_load(&mock_bt_fail_writes)) return -1;
+    return (int)len;
+}
+int SDL_hid_close(SDL_hid_device *dev) {
+    if (dev) atomic_fetch_add(&mock_bt_closes, 1);
+    return 0;
+}
 
 // ---- 1. 47-byte DualSense HID Packet Construction
 static void test_hid_packets(void) {
@@ -908,7 +974,7 @@ static void test_reset_and_speaker_only_rumble(void) {
     dualsense_reset();
     assert(!hd_live);
     assert(usb_stream == NULL && mock_audio_cb == NULL);
-    assert(bt_dev == NULL);
+    assert(!bt_is_confirmed(pad) && !atomic_load(&bt_want));
     assert(!atomic_load(&g_spk_hw_active));
     assert(dualsense_speaker_duck_epoch() != epoch_before);
     for (int i = 0; i < SPK_SLOTS; i++) assert(atomic_load(&g_spk_slots[i].state) == 0);
@@ -2715,7 +2781,115 @@ static void test_bluetooth_haptics_and_transport_handoff(void) {
     scene_frame(DS_CLEAR);
     assert(mock_audio_cb != NULL);
     dualsense_reset();
-    puts("[PASS] 32. Bluetooth 0x32 framing/CRC32 (std & saxense), wireless keepalive suppression & USB<->BT handoff");
+
+    // 3. Async BT worker hardening: write-confirmed probe + exponential backoff (5s->10s->20s->40s->60s),
+    //    strict 2-controller serial matching (never hijack Player 2), off-thread HID open, and non-blocking hung-write teardown!
+    pthread_t main_tid = pthread_self();
+    SDL_Gamepad *pad = (SDL_Gamepad *)(uintptr_t)0x5555;
+    mock_conn = SDL_JOYSTICK_CONNECTION_WIRELESS;
+    mock_pad_path = "/dev/mock-dualsense-p1";
+    mock_pad_serial = "d4-2f-4b-26-7f-64";
+    atomic_store(&mock_bt_open_ok, true);
+    atomic_store(&mock_bt_direct_path_ok, true);
+    atomic_store(&mock_bt_fail_writes, true);
+    atomic_store(&mock_bt_opens, 0);
+    atomic_store(&mock_bt_closes, 0);
+    atomic_store(&mock_bt_write_attempts, 0);
+    g_settings.dualsense_haptics = true;
+    g_settings.rumble = true;
+
+    // 3a. Read-only / write-denied handle (held by another app): normal SDL rumble NEVER muted + 1 probe write + exponential backoff
+    g_now_ns += MS(100);
+    assert(!dualsense_update(pad, true, TENSION_NONE));
+    pthread_mutex_lock(&bt_lock);
+    while (!bt_worker_idle || bt_try_pending) pthread_cond_wait(&bt_state_cond, &bt_lock);
+    pthread_mutex_unlock(&bt_lock);
+    assert(!dualsense_is_hd_active(pad));
+    assert(atomic_load(&mock_bt_opens) == 1 && atomic_load(&mock_bt_closes) == 1);
+    assert(atomic_load(&mock_bt_write_attempts) == 1);
+    pthread_mutex_lock(&mock_bt_lock);
+    assert(mock_bt_open_tid_set && !pthread_equal(mock_bt_open_tid, main_tid));
+    pthread_mutex_unlock(&mock_bt_lock);
+
+    const uint64_t delays_ms[] = {5000, 10000, 20000, 40000, 60000};
+    for (int step = 0; step < 5; step++) {
+        int before = atomic_load(&mock_bt_opens);
+        g_now_ns += MS(delays_ms[step] - 500);
+        assert(!dualsense_update(pad, true, TENSION_NONE));
+        assert(atomic_load(&mock_bt_opens) == before);
+        g_now_ns += MS(500);
+        assert(!dualsense_update(pad, true, TENSION_NONE));
+        pthread_mutex_lock(&bt_lock);
+        while (!bt_worker_idle || bt_try_pending) pthread_cond_wait(&bt_state_cond, &bt_lock);
+        pthread_mutex_unlock(&bt_lock);
+        assert(atomic_load(&mock_bt_opens) == before + 1 && atomic_load(&mock_bt_closes) == before + 1);
+    }
+
+    // 3b. Two controllers: direct path fails -> must NEVER steal Player 2 (first in enumeration)!
+    dualsense_reset();
+    pthread_mutex_lock(&bt_lock);
+    while (!bt_worker_idle || bt_try_pending) pthread_cond_wait(&bt_state_cond, &bt_lock);
+    pthread_mutex_unlock(&bt_lock);
+    atomic_store(&mock_bt_fail_writes, false);
+    atomic_store(&mock_bt_direct_path_ok, false);
+    int opens_before = atomic_load(&mock_bt_opens);
+    mock_pad_serial = "";
+    g_now_ns += MS(100);
+    assert(!dualsense_update(pad, true, TENSION_NONE));
+    pthread_mutex_lock(&bt_lock);
+    while (!bt_worker_idle || bt_try_pending) pthread_cond_wait(&bt_state_cond, &bt_lock);
+    pthread_mutex_unlock(&bt_lock);
+    assert(atomic_load(&mock_bt_opens) == opens_before);
+
+    mock_pad_serial = "d4-2f-4b-26-7f-64";
+    g_now_ns += MS(100);
+    dualsense_update(pad, true, TENSION_NONE);
+    pthread_mutex_lock(&bt_lock);
+    while (!atomic_load(&bt_confirmed)) pthread_cond_wait(&bt_state_cond, &bt_lock);
+    pthread_mutex_unlock(&bt_lock);
+    g_now_ns += MS(20);
+    assert(dualsense_update(pad, true, TENSION_NONE) && dualsense_is_hd_active(pad));
+    pthread_mutex_lock(&mock_bt_lock);
+    assert(!strcmp(mock_bt_last_path, mock_bt_path_p1));
+    pthread_mutex_unlock(&mock_bt_lock);
+
+    // 3c. Hung SDL_hid_write: switching to USB and dualsense_reset() NEVER block the window thread!
+    int closes_before_hang = atomic_load(&mock_bt_closes);
+    g_vib[0] = (VibrationValue){0.7f, 160.0f, 0.4f, 320.0f};
+    g_now_ns += MS(20);
+    dualsense_frame(false);
+    assert(dualsense_update(pad, true, TENSION_NONE));
+    pthread_mutex_lock(&mock_bt_lock);
+    mock_bt_block_writes = true;
+    while (!mock_bt_blocked_now) pthread_cond_wait(&mock_bt_cond, &mock_bt_lock);
+    pthread_mutex_unlock(&mock_bt_lock);
+
+    mock_conn = SDL_JOYSTICK_CONNECTION_WIRED;
+    g_now_ns += MS(2100);
+    assert(dualsense_update(pad, true, TENSION_NONE));  // returns immediately and opens USB!
+    assert(mock_audio_cb != NULL);
+    dualsense_reset();
+    assert(mock_audio_cb == NULL);
+
+    pthread_mutex_lock(&mock_bt_lock);
+    mock_bt_block_writes = false;
+    pthread_cond_broadcast(&mock_bt_cond);
+    pthread_mutex_unlock(&mock_bt_lock);
+    pthread_mutex_lock(&bt_lock);
+    while (!bt_worker_idle || bt_try_pending) pthread_cond_wait(&bt_state_cond, &bt_lock);
+    pthread_mutex_unlock(&bt_lock);
+    assert(atomic_load(&mock_bt_closes) == closes_before_hang + 1);
+
+    // Restore mock defaults for subsequent suites
+    memset(g_vib, 0, sizeof g_vib);
+    atomic_store(&mock_bt_open_ok, false);
+    atomic_store(&mock_bt_direct_path_ok, true);
+    atomic_store(&mock_bt_fail_writes, false);
+    mock_pad_path = NULL;
+    mock_pad_serial = NULL;
+    mock_conn = SDL_JOYSTICK_CONNECTION_WIRED;
+    dualsense_reset();
+    puts("[PASS] 32. Bluetooth 0x32 CRC32 (std/saxense), confirmed-write + backoff, 2-pad serial match, hung-write teardown & USB<->BT handoff");
 }
 
 static void test_ceremony_lightbar_only_eviction_and_bfstm_safety(void) {

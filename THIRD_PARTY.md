@@ -9,6 +9,7 @@ This repository contains **no game files, audio assets, ROMs, keys, or binaries*
 
 ## Protocol & Design References
 
+- **[SAxense](https://apps.sdore.me/SAxense)** ([egormanga/SAxense](https://github.com/egormanga/SAxense)), **[ds5-bt-haptics](https://github.com/yyusvf/ds5-bt-haptics)** / **[DS5Dongle](https://github.com/awalol/DS5Dongle)** — Protocol documentation of the Sony DualSense Bluetooth HID output report `0x32` 3 kHz haptics wire format (`src/dualsense.c` is a clean-room C implementation of the hardware wire format; no MPL-2.0 source code copied).
 - **[torvalds/linux `drivers/hid/hid-playstation.c`](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/hid/hid-playstation.c)** — Sony DualSense USB LED setup packet (`RELEASE_LEDS` + `LIGHT_OUT`), `valid_flag1` bit layout (including leaving `POWER_SAVE_CONTROL_ENABLE` unset so microphone mute state is untouched), and player LED bit positions.
 - **[libsdl-org/SDL `SDL_hidapi_ps5.c`](https://github.com/libsdl-org/SDL)** (zlib License) — SDL3 `DS5EffectsState_t` 47-byte HID output report layout and player LED instant/fade bit 5 (`0x20`).
 - **[jeffsancti/python-dualsense-test](https://github.com/jeffsancti/python-dualsense-test)** (MIT License) — Material haptic texture comparison reference.
