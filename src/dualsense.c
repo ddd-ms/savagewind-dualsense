@@ -2657,8 +2657,9 @@ static bool usb_update(SDL_Gamepad *pad, bool want, uint64_t now) {
 }
 
 // ------------------------------------------------------------------ Bluetooth 0x32 3 kHz haptics reports (async worker)
-// Clean-room C implementation of the Sony DualSense Bluetooth HID output report 0x32 wire format documented by SAxense
-// (https://apps.sdore.me/SAxense), ds5-bt-haptics / DS5Dongle, and rx580-SavageWindRecomp (see THIRD_PARTY.md).
+// Packet framing (crc_step, s8, bt_report) is adapted from Pedro-Cesar-Rocha/rx580-SavageWindRecomp (MIT),
+// implementing the Sony DualSense Bluetooth HID output report 0x32 wire format documented by SAxense
+// (https://apps.sdore.me/SAxense) and ds5-bt-haptics / DS5Dongle (no MPL-2.0 source code copied; see THIRD_PARTY.md).
 #define BT_RATE 3000
 #define BT_FRAMES 32
 #define BT_REPORT 142
@@ -2880,14 +2881,28 @@ static void *bt_worker(void *arg) {
                 bt_report(rep, l, r, seq++, counter++, saxense);
                 if (SDL_hid_write(dev, rep, sizeof rep) < 0) {
                     if (!fails++) LOG("[dualsense] Bluetooth haptics report not sent: %s\n", SDL_GetError());
-                    if (fails >= BT_FALLBACK_FAILS)
+                    if (fails == BT_FALLBACK_FAILS) {
+                        pthread_mutex_lock(&bt_lock);
                         atomic_store_explicit(&bt_confirmed, false, memory_order_release);
+                        pthread_cond_broadcast(&bt_state_cond);
+                        pthread_mutex_unlock(&bt_lock);
+                    }
                     if (fails >= BT_MAX_FAILS) {
                         failed_out = true;
                         break;
                     }
                 } else if (fails) {
+                    bool was_dropped = fails >= BT_FALLBACK_FAILS;
                     fails = 0;
+                    if (was_dropped) {
+                        pthread_mutex_lock(&bt_lock);
+                        if (atomic_load_explicit(&bt_want, memory_order_acquire) &&
+                            atomic_load_explicit(&bt_req_gen, memory_order_acquire) == my_gen) {
+                            atomic_store_explicit(&bt_confirmed, true, memory_order_release);
+                            pthread_cond_broadcast(&bt_state_cond);
+                        }
+                        pthread_mutex_unlock(&bt_lock);
+                    }
                 }
             }
             if (!atomic_load_explicit(&bt_want, memory_order_acquire) ||

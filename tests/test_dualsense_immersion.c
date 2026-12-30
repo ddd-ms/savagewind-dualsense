@@ -192,11 +192,11 @@ char *SDL_strcasestr(const char *haystack, const char *needle) {
 void SDL_free(void *mem) { free(mem); }
 static _Atomic bool mock_bt_open_ok = false;
 static _Atomic bool mock_bt_direct_path_ok = true;
-static _Atomic bool mock_bt_fail_writes = false;
 static _Atomic int mock_bt_opens, mock_bt_closes, mock_bt_write_attempts;
 static pthread_mutex_t mock_bt_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mock_bt_cond = PTHREAD_COND_INITIALIZER;
-static bool mock_bt_block_writes, mock_bt_blocked_now;
+static int mock_bt_fail_writes;  // guarded by mock_bt_lock: 0 = ok, <0 = always fail, >0 = fail next N writes
+static bool mock_bt_block_writes, mock_bt_hold_after_fails, mock_bt_blocked_now;
 static char mock_bt_last_path[256];
 static pthread_t mock_bt_open_tid;
 static bool mock_bt_open_tid_set;
@@ -233,18 +233,34 @@ SDL_hid_device_info *SDL_hid_enumerate(unsigned short vid, unsigned short pid) {
     return atomic_load(&mock_bt_open_ok) ? &mock_bt_enum_p2 : NULL;
 }
 void SDL_hid_free_enumeration(SDL_hid_device_info *devs) { (void)devs; }
+static void mock_bt_set_fail(int mode, bool hold_after) {
+    pthread_mutex_lock(&mock_bt_lock);
+    mock_bt_fail_writes = mode;
+    mock_bt_hold_after_fails = hold_after;
+    pthread_cond_broadcast(&mock_bt_cond);
+    pthread_mutex_unlock(&mock_bt_lock);
+}
+
 int SDL_hid_write(SDL_hid_device *dev, const unsigned char *data, size_t len) {
     (void)dev; (void)data;
     atomic_fetch_add(&mock_bt_write_attempts, 1);
     pthread_mutex_lock(&mock_bt_lock);
-    while (mock_bt_block_writes) {
+    if (mock_bt_fail_writes < 0) {
+        pthread_mutex_unlock(&mock_bt_lock);
+        return -1;
+    }
+    if (mock_bt_fail_writes > 0) {
+        mock_bt_fail_writes--;
+        pthread_mutex_unlock(&mock_bt_lock);
+        return -1;
+    }
+    while (mock_bt_block_writes || mock_bt_hold_after_fails) {
         mock_bt_blocked_now = true;
         pthread_cond_broadcast(&mock_bt_cond);
         pthread_cond_wait(&mock_bt_cond, &mock_bt_lock);
     }
     mock_bt_blocked_now = false;
     pthread_mutex_unlock(&mock_bt_lock);
-    if (atomic_load(&mock_bt_fail_writes)) return -1;
     return (int)len;
 }
 int SDL_hid_close(SDL_hid_device *dev) {
@@ -2791,7 +2807,7 @@ static void test_bluetooth_haptics_and_transport_handoff(void) {
     mock_pad_serial = "d4-2f-4b-26-7f-64";
     atomic_store(&mock_bt_open_ok, true);
     atomic_store(&mock_bt_direct_path_ok, true);
-    atomic_store(&mock_bt_fail_writes, true);
+    mock_bt_set_fail(-1, false);
     atomic_store(&mock_bt_opens, 0);
     atomic_store(&mock_bt_closes, 0);
     atomic_store(&mock_bt_write_attempts, 0);
@@ -2830,7 +2846,7 @@ static void test_bluetooth_haptics_and_transport_handoff(void) {
     pthread_mutex_lock(&bt_lock);
     while (!bt_worker_idle || bt_try_pending) pthread_cond_wait(&bt_state_cond, &bt_lock);
     pthread_mutex_unlock(&bt_lock);
-    atomic_store(&mock_bt_fail_writes, false);
+    mock_bt_set_fail(0, false);
     atomic_store(&mock_bt_direct_path_ok, false);
     int opens_before = atomic_load(&mock_bt_opens);
     mock_pad_serial = "";
@@ -2852,6 +2868,27 @@ static void test_bluetooth_haptics_and_transport_handoff(void) {
     pthread_mutex_lock(&mock_bt_lock);
     assert(!strcmp(mock_bt_last_path, mock_bt_path_p1));
     pthread_mutex_unlock(&mock_bt_lock);
+
+    // 3b2. Short burst of failed writes (>= BT_FALLBACK_FAILS, < BT_MAX_FAILS) temporarily restores normal rumble,
+    //      and the next good write MUST re-confirm bt_confirmed so both never play simultaneously!
+    g_vib[0] = (VibrationValue){0.7f, 160.0f, 0.4f, 320.0f};
+    g_now_ns += MS(20);
+    dualsense_frame(false);
+    assert(dualsense_update(pad, true, TENSION_NONE));
+    int closes_before_transient = atomic_load(&mock_bt_closes);
+    mock_bt_set_fail(BT_FALLBACK_FAILS, true);
+    pthread_mutex_lock(&bt_lock);
+    while (atomic_load(&bt_confirmed)) pthread_cond_wait(&bt_state_cond, &bt_lock);
+    pthread_mutex_unlock(&bt_lock);
+    g_now_ns += MS(20);
+    assert(!dualsense_update(pad, true, TENSION_NONE));  // normal SDL rumble restored during burst
+    mock_bt_set_fail(0, false);
+    pthread_mutex_lock(&bt_lock);
+    while (!atomic_load(&bt_confirmed)) pthread_cond_wait(&bt_state_cond, &bt_lock);
+    pthread_mutex_unlock(&bt_lock);
+    g_now_ns += MS(20);
+    assert(dualsense_update(pad, true, TENSION_NONE) && dualsense_is_hd_active(pad));
+    assert(atomic_load(&mock_bt_closes) == closes_before_transient);
 
     // 3c. Hung SDL_hid_write: switching to USB and dualsense_reset() NEVER block the window thread!
     int closes_before_hang = atomic_load(&mock_bt_closes);
@@ -2884,7 +2921,7 @@ static void test_bluetooth_haptics_and_transport_handoff(void) {
     memset(g_vib, 0, sizeof g_vib);
     atomic_store(&mock_bt_open_ok, false);
     atomic_store(&mock_bt_direct_path_ok, true);
-    atomic_store(&mock_bt_fail_writes, false);
+    mock_bt_set_fail(0, false);
     mock_pad_path = NULL;
     mock_pad_serial = NULL;
     mock_conn = SDL_JOYSTICK_CONNECTION_WIRED;
